@@ -10,62 +10,93 @@ public enum ChannelMode
     Right = 2
 }
 
+/// <summary>One physical output: processes captured audio and plays it through WASAPI.</summary>
 public class AudioOutputChannel : IDisposable
 {
-    private readonly MMDevice _device;
-    private readonly object _writeLock = new();
-    private WasapiOut? _output;
-    private BufferedWaveProvider? _bufferedProvider;
-    private DelayBuffer? _delayBuffer;
-    private volatile float _volume = 1.0f;
-    private volatile int _delayMs;
-    private WaveFormat? _waveFormat;
-    private int _outputLatencyMs;
-    private byte[]? _garbageBuffer;
-
-    private float[]? _processBuffer;
-    private float[]? _delayedBuffer;
-    private byte[]? _byteBuffer;
-
-    // Resampling support for format-incompatible devices (e.g. FxSound virtual device)
-    private bool _needsResample;
-    private float _resampleRatio;
-    private int _inputChannels;   // capture source channel count (may be >2)
-    private int _outputChannels;  // actual output channel count (typically 2)
-    private float[]? _resampleBuffer;
-    private float[]? _stereoBuffer; // for downmixing multichannel → stereo
-
-    // Endpoint volume boost for >100% volume
-    private AudioEndpointVolume? _endpointVolume;
-    private float _savedEndpointVolume = -1f;
-    private bool _endpointBoosted;
-
-    public const float MaxVolume = 5.0f;
-
     private const int WiredLatencyEstimateMs = 10;
     private const int BluetoothLatencyEstimateMs = 180;
 
-    // PKEY_Device_EnumeratorName = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 24
-    private static readonly NAudio.CoreAudioApi.PropertyKey PKEY_EnumeratorName =
+    /// <summary>
+    /// A loopback source delivers nothing while no app is playing. After a gap this long the
+    /// delay line holds the tail of the previous sound, which must not leak into the next one.
+    /// </summary>
+    private const int SourceGapMs = 250;
+
+    // PKEY_Device_EnumeratorName
+    private static readonly PropertyKey PKEY_EnumeratorName =
         new(new Guid("{A45C254E-DF1C-4EFD-8020-67D146A850E0}"), 24);
 
-    public string DeviceId => _device.ID;
-    public string FriendlyName => _device.FriendlyName;
-    public bool IsPlaying => _output?.PlaybackState == PlaybackState.Playing;
-    public bool IsEnabled { get; set; } = true;
-    public bool IsBluetooth { get; private set; }
-    public ChannelMode ChannelMode { get; set; } = ChannelMode.Stereo;
+    private readonly MMDevice _device;
+    private readonly object _writeLock = new();
+
+    private WasapiOut? _output;
+    private BufferedWaveProvider? _bufferedProvider;
+    private DelayBuffer? _delayBuffer;
+    private StreamingResampler? _resampler;
+    private int _outputLatencyMs;
+    private int _inputChannels;
+    private int _outputChannels;
+
+    // Reused by WriteSamples so the audio path does not allocate
+    private float[] _stereoBuffer = Array.Empty<float>();
+    private float[] _processBuffer = Array.Empty<float>();
+    private byte[] _byteBuffer = Array.Empty<byte>();
+    private byte[] _discardBuffer = Array.Empty<byte>();
+    private GainCurve _lastCurve;
+    private long _lastWriteTick;
+
+    private volatile float _volume = 1.0f;
+    private volatile float _systemGain = 1.0f;
+    private volatile bool _isMuted;
+    private volatile int _delayMs;
+    private volatile ChannelMode _channelMode;
+    private volatile float _peak;
+
+    // Raises the device's own volume while boosting above 100%
+    private readonly AudioEndpointVolume? _endpointVolume;
+    private float? _originalEndpointVolume;
+    private float _boostedEndpointVolume;
+    private bool _allowEndpointBoost = true;
+
+    public string DeviceId { get; }
+    public bool IsBluetooth { get; }
+    public int EstimatedLatencyMs => LatencyFor(IsBluetooth);
     public string ErrorMessage { get; private set; } = string.Empty;
-    public bool HasError => !string.IsNullOrEmpty(ErrorMessage);
-    public int FineTuneMs { get; set; } = 0;
+    public int FineTuneMs { get; set; }
+
+    /// <summary>True when this device is the capture source and is therefore not played to.</summary>
+    public bool IsSource { get; set; }
+
+    public bool IsPlaying => _output?.PlaybackState == PlaybackState.Playing;
+
+    public ChannelMode ChannelMode { get => _channelMode; set => _channelMode = value; }
+    public bool IsMuted { get => _isMuted; set => _isMuted = value; }
+
+    /// <summary>Linear gain following the system volume, applied on top of <see cref="Volume"/>.</summary>
+    public float SystemGain { get => _systemGain; set => _systemGain = Math.Clamp(value, 0f, 1f); }
 
     public float Volume
     {
         get => _volume;
         set
         {
-            _volume = Math.Clamp(value, 0.0f, MaxVolume);
-            ApplyEndpointBoost();
+            _volume = Math.Clamp(value, 0.0f, VolumeScale.MaxVolume);
+            UpdateEndpointBoost();
+        }
+    }
+
+    /// <summary>
+    /// Turned off when the app is following this very device's volume, since boosting it
+    /// would feed back into the value being followed.
+    /// </summary>
+    public bool AllowEndpointBoost
+    {
+        get => _allowEndpointBoost;
+        set
+        {
+            if (_allowEndpointBoost == value) return;
+            _allowEndpointBoost = value;
+            UpdateEndpointBoost();
         }
     }
 
@@ -74,148 +105,133 @@ public class AudioOutputChannel : IDisposable
         get => _delayMs;
         set
         {
-            _delayMs = Math.Max(0, value);
+            _delayMs = Math.Clamp(value, 0, DelayBuffer.MaxDelayMs);
             _delayBuffer?.UpdateDelay(_delayMs);
         }
     }
 
+    /// <summary>Playback ended because of a device error.</summary>
+    public event EventHandler? Failed;
+
     public AudioOutputChannel(MMDevice device)
     {
         _device = device;
-        DetectBluetooth();
-        try { _endpointVolume = _device.AudioEndpointVolume; } catch { }
+        DeviceId = device.ID;
+        IsBluetooth = IsBluetoothDevice(device);
+        try { _endpointVolume = device.AudioEndpointVolume; } catch { }
     }
 
-    private void DetectBluetooth()
+    public static int LatencyFor(bool isBluetooth)
+        => isBluetooth ? BluetoothLatencyEstimateMs : WiredLatencyEstimateMs;
+
+    public static bool IsBluetoothDevice(MMDevice device)
     {
         try
         {
-            var prop = _device.Properties[PKEY_EnumeratorName];
-            var enumeratorName = prop?.Value as string ?? "";
-            IsBluetooth = enumeratorName.Contains("BTH", StringComparison.OrdinalIgnoreCase);
+            return device.Properties[PKEY_EnumeratorName]?.Value is string name
+                   && name.Contains("BTH", StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
-            IsBluetooth = false;
+            return false;
         }
+    }
+
+    /// <summary>Returns the highest output level since the last call (0..1).</summary>
+    public float TakePeak()
+    {
+        float peak = _peak;
+        _peak = 0f;
+        return peak;
     }
 
     public void Initialize(WaveFormat captureFormat)
     {
         lock (_writeLock)
         {
-            try
+            ReleaseOutput();
+            ErrorMessage = string.Empty;
+            _inputChannels = captureFormat.Channels;
+            _outputChannels = Math.Min(captureFormat.Channels, 2);
+
+            string? error = null;
+            foreach (int rate in CandidateRates(captureFormat.SampleRate))
             {
-                ErrorMessage = string.Empty;
-                _waveFormat = captureFormat;
-                _needsResample = false;
-                _inputChannels = captureFormat.Channels;
-                _outputChannels = Math.Min(captureFormat.Channels, 2); // stereo output
-                _output?.Stop();
-                _output?.Dispose();
-                _output = null;
+                var format = WaveFormat.CreateIeeeFloatWaveFormat(rate, _outputChannels);
 
-                // Build candidate formats using stereo output (device-native channel count).
-                // Multichannel capture (e.g. VB-Audio 16ch) is downmixed to stereo in WriteSamples.
-                int outCh = _outputChannels;
-                var candidates = new List<WaveFormat>
-                {
-                    WaveFormat.CreateIeeeFloatWaveFormat(captureFormat.SampleRate, outCh)
-                };
+                // Fastest mode first, then progressively more compatible ones
+                error = TryInitOutput(format, eventSync: true, IsBluetooth ? 80 : 30);
+                if (error != null) error = TryInitOutput(format, eventSync: false, IsBluetooth ? 100 : 40);
+                if (error != null) error = TryInitOutput(format, eventSync: false, IsBluetooth ? 150 : 60);
+                if (error != null) continue;
 
-                try
-                {
-                    var mix = _device.AudioClient.MixFormat;
-                    if (mix.SampleRate != captureFormat.SampleRate)
-                        candidates.Add(WaveFormat.CreateIeeeFloatWaveFormat(mix.SampleRate, outCh));
-                }
-                catch { }
-
-                // Common sample rates as last resort
-                foreach (int rate in new[] { 48000, 44100 })
-                {
-                    if (candidates.All(c => c.SampleRate != rate))
-                        candidates.Add(WaveFormat.CreateIeeeFloatWaveFormat(rate, outCh));
-                }
-
-                string? lastError = null;
-                WaveFormat? successFormat = null;
-
-                foreach (var fmt in candidates)
-                {
-                    // 1. Try low latency with event-driven mode (best performance)
-                    _outputLatencyMs = IsBluetooth ? 80 : 30;
-                    lastError = TryInitOutput(fmt, useEventSync: true);
-                    if (lastError == null) { successFormat = fmt; break; }
-
-                    // 2. Try standard latency with timer-driven mode (highly compatible)
-                    _outputLatencyMs = IsBluetooth ? 100 : 40;
-                    lastError = TryInitOutput(fmt, useEventSync: false);
-                    if (lastError == null) { successFormat = fmt; break; }
-
-                    // 3. Try high latency with timer-driven mode (fallback for virtual/problematic drivers)
-                    _outputLatencyMs = IsBluetooth ? 150 : 60;
-                    lastError = TryInitOutput(fmt, useEventSync: false);
-                    if (lastError == null) { successFormat = fmt; break; }
-                }
-
-                if (successFormat == null || _output == null)
-                {
-                    ErrorMessage = lastError ?? "Cannot initialize output";
-                    _output = null;
-                    return;
-                }
-
-                int outSampleRate = successFormat.SampleRate;
-                if (outSampleRate != captureFormat.SampleRate)
-                {
-                    _needsResample = true;
-                    _resampleRatio = (float)outSampleRate / captureFormat.SampleRate;
-                }
-
-                _delayBuffer = new DelayBuffer(outSampleRate, outCh, _delayMs);
-
-                int maxSamples = (int)(outSampleRate * outCh * 0.1);
-                _processBuffer = new float[maxSamples];
-                _delayedBuffer = new float[maxSamples];
-                _byteBuffer = new byte[maxSamples * 4];
+                _resampler = rate == captureFormat.SampleRate
+                    ? null
+                    : new StreamingResampler(captureFormat.SampleRate, rate, _outputChannels);
+                _delayBuffer = new DelayBuffer(rate, _outputChannels, _delayMs);
+                _lastCurve = default; // fade in from silence
+                _lastWriteTick = 0;
+                return;
             }
-            catch (Exception ex)
-            {
-                ErrorMessage = ex.Message;
-                _output = null;
-            }
+
+            ErrorMessage = error ?? "Cannot initialize output";
         }
     }
 
-    private string? TryInitOutput(WaveFormat format, bool useEventSync)
+    private IEnumerable<int> CandidateRates(int captureRate)
     {
+        var rates = new List<int> { captureRate };
         try
         {
-            _output?.Dispose();
-            _bufferedProvider = new BufferedWaveProvider(format)
+            using var client = _device.AudioClient;
+            rates.Add(client.MixFormat.SampleRate);
+        }
+        catch { }
+        rates.Add(48000);
+        rates.Add(44100);
+        return rates.Distinct();
+    }
+
+    private string? TryInitOutput(WaveFormat format, bool eventSync, int latencyMs)
+    {
+        WasapiOut? output = null;
+        try
+        {
+            var provider = new BufferedWaveProvider(format)
             {
                 BufferDuration = TimeSpan.FromMilliseconds(500),
                 DiscardOnBufferOverflow = true
             };
-            _output = new WasapiOut(_device, AudioClientShareMode.Shared, useEventSync, _outputLatencyMs);
-            _output.Init(_bufferedProvider);
+            output = new WasapiOut(_device, AudioClientShareMode.Shared, eventSync, latencyMs);
+            output.Init(provider);
+            output.PlaybackStopped += OnPlaybackStopped;
+
+            _output = output;
+            _bufferedProvider = provider;
+            _outputLatencyMs = latencyMs;
             return null;
         }
         catch (Exception ex)
         {
-            _output?.Dispose();
-            _output = null;
+            output?.Dispose();
             return ex.Message;
         }
     }
 
+    private void OnPlaybackStopped(object? sender, StoppedEventArgs e)
+    {
+        if (e.Exception == null || !ReferenceEquals(sender, _output)) return;
+        ErrorMessage = e.Exception.Message;
+        Failed?.Invoke(this, EventArgs.Empty);
+    }
+
     public void Start()
     {
-        if (!IsEnabled || _output == null) return;
+        if (_output == null) return;
         try
         {
             _output.Play();
+            UpdateEndpointBoost();
         }
         catch (Exception ex)
         {
@@ -223,213 +239,162 @@ public class AudioOutputChannel : IDisposable
         }
     }
 
+    /// <summary>Called on the capture thread. <paramref name="samples"/> is shared and not modified.</summary>
     public void WriteSamples(float[] samples, int count)
     {
         lock (_writeLock)
         {
-            if (_bufferedProvider == null || _delayBuffer == null || _waveFormat == null)
-                return;
+            if (_bufferedProvider == null || _delayBuffer == null) return;
 
-            float[] workSamples = samples;
-            int workCount = count;
+            long now = Environment.TickCount64;
+            if (now - _lastWriteTick > SourceGapMs) _delayBuffer.Clear();
+            _lastWriteTick = now;
 
-            // Downmix multichannel capture (e.g. 16ch VB-Audio) to stereo.
-            // Extract channels 0 (L) and 1 (R) from the interleaved source.
-            if (_inputChannels > _outputChannels)
+            if (_inputChannels > 2)
             {
-                int frames = workCount / _inputChannels;
-                int stereoCount = frames * _outputChannels;
-                if (_stereoBuffer == null || _stereoBuffer.Length < stereoCount)
-                    _stereoBuffer = new float[stereoCount];
-
-                for (int f = 0; f < frames; f++)
-                {
-                    int srcOff = f * _inputChannels;
-                    int dstOff = f * _outputChannels;
-                    for (int ch = 0; ch < _outputChannels; ch++)
-                        _stereoBuffer[dstOff + ch] = workSamples[srcOff + ch];
-                }
-
-                workSamples = _stereoBuffer;
-                workCount = stereoCount;
+                EnsureSize(ref _stereoBuffer, count / _inputChannels * 2);
+                count = Downmixer.ToStereo(samples, count, _inputChannels, _stereoBuffer);
+                samples = _stereoBuffer;
             }
 
-            if (_needsResample)
+            if (_resampler != null)
             {
-                workCount = Resample(workSamples, workCount);
-                workSamples = _resampleBuffer!;
+                count = _resampler.Process(samples, count);
+                samples = _resampler.Output;
+            }
+            if (count == 0) return;
+
+            EnsureSize(ref _processBuffer, count);
+            EnsureSize(ref _byteBuffer, count * sizeof(float));
+            var buffer = _processBuffer;
+
+            var mode = _channelMode;
+            if (mode != ChannelMode.Stereo && _outputChannels == 2)
+            {
+                int side = mode == ChannelMode.Left ? 0 : 1;
+                for (int i = 0; i + 1 < count; i += 2)
+                    buffer[i] = buffer[i + 1] = samples[i + side];
+            }
+            else
+            {
+                Array.Copy(samples, buffer, count);
             }
 
-            if (_processBuffer == null || workCount > _processBuffer.Length)
+            // Volume comes after the delay so that slider moves are heard immediately
+            _delayBuffer.Process(buffer, buffer, count);
+
+            var curve = new GainCurve(_volume, _isMuted ? 0f : _systemGain);
+            VolumeProcessor.ApplyRamp(buffer, buffer, count, _lastCurve, curve);
+            _lastCurve = curve;
+
+            float peak = 0f;
+            for (int i = 0; i < count; i++)
             {
-                _processBuffer = new float[workCount];
-                _delayedBuffer = new float[workCount];
-                _byteBuffer = new byte[workCount * 4];
+                float sample = Math.Clamp(buffer[i], -1f, 1f);
+                buffer[i] = sample;
+                peak = Math.Max(peak, Math.Abs(sample));
             }
+            if (peak > _peak) _peak = peak;
 
-            VolumeProcessor.Apply(workSamples, _processBuffer, workCount, _volume);
-
-            // L/R channel extraction: Left=index 0, Right=index 1 (standard PCM interleaving)
-            if (ChannelMode != ChannelMode.Stereo && _outputChannels >= 2)
-            {
-                int srcCh = ChannelMode == ChannelMode.Left ? 0 : 1;
-                for (int i = 0; i < workCount; i += _outputChannels)
-                {
-                    float sample = _processBuffer[i + srcCh];
-                    for (int ch = 0; ch < _outputChannels; ch++)
-                        _processBuffer[i + ch] = sample;
-                }
-            }
-
-            _delayBuffer.Process(_processBuffer, _delayedBuffer!, workCount);
-
-            // Safety clamp — tanh compression keeps signal in range, this is a fallback
-            for (int i = 0; i < workCount; i++)
-                _delayedBuffer![i] = Math.Clamp(_delayedBuffer[i], -1.0f, 1.0f);
-
-            Buffer.BlockCopy(_delayedBuffer!, 0, _byteBuffer!, 0, workCount * 4);
-
-            // Active buffer management to prevent clock drift and startup delay accumulation.
-            // Dynamically scale thresholds based on the incoming capture block size.
-            int sampleRate = _bufferedProvider.WaveFormat.SampleRate;
-            int channels = _bufferedProvider.WaveFormat.Channels;
-            int writeDurationMs = (workCount * 1000) / (sampleRate * channels);
-
-            int targetMs = _outputLatencyMs + (int)(writeDurationMs * 1.5f);
-            int maxMs = _outputLatencyMs + (writeDurationMs * 3);
-
-            int currentBufferedBytes = _bufferedProvider.BufferedBytes;
-            int maxBufferedBytes = (int)((long)maxMs * _bufferedProvider.WaveFormat.AverageBytesPerSecond / 1000);
-            if (currentBufferedBytes > maxBufferedBytes)
-            {
-                int targetBufferedBytes = (int)((long)targetMs * _bufferedProvider.WaveFormat.AverageBytesPerSecond / 1000);
-                int bytesToDiscard = currentBufferedBytes - targetBufferedBytes;
-                int blockAlign = _bufferedProvider.WaveFormat.BlockAlign;
-                bytesToDiscard = (bytesToDiscard / blockAlign) * blockAlign;
-
-                if (bytesToDiscard > 0)
-                {
-                    if (_garbageBuffer == null || _garbageBuffer.Length < bytesToDiscard)
-                    {
-                        _garbageBuffer = new byte[bytesToDiscard];
-                    }
-                    _bufferedProvider.Read(_garbageBuffer, 0, bytesToDiscard);
-                }
-            }
-
-            _bufferedProvider.AddSamples(_byteBuffer!, 0, workCount * 4);
+            Buffer.BlockCopy(buffer, 0, _byteBuffer, 0, count * sizeof(float));
+            TrimBacklog(_bufferedProvider, count);
+            _bufferedProvider.AddSamples(_byteBuffer, 0, count * sizeof(float));
         }
     }
 
     /// <summary>
-    /// Linear interpolation resampler for converting between sample rates.
-    /// Returns the number of output samples.
+    /// Capture and playback run on different clocks, so the queue slowly grows on some devices.
+    /// Once it exceeds the limit, drop the oldest audio to get back to the target latency.
     /// </summary>
-    private int Resample(float[] input, int inputCount)
+    private void TrimBacklog(BufferedWaveProvider provider, int incomingSamples)
     {
-        int channels = _outputChannels;
-        int inputFrames = inputCount / channels;
-        int outputFrames = (int)(inputFrames * _resampleRatio);
-        int outputCount = outputFrames * channels;
+        var format = provider.WaveFormat;
+        int blockMs = incomingSamples * 1000 / (format.SampleRate * format.Channels);
+        int targetMs = _outputLatencyMs + blockMs * 3 / 2;
+        int maxMs = _outputLatencyMs + blockMs * 3;
 
-        if (_resampleBuffer == null || _resampleBuffer.Length < outputCount)
-            _resampleBuffer = new float[outputCount];
+        int buffered = provider.BufferedBytes;
+        if (buffered <= (long)maxMs * format.AverageBytesPerSecond / 1000) return;
 
-        double invRatio = 1.0 / _resampleRatio;
-        for (int i = 0; i < outputFrames; i++)
-        {
-            double srcPos = i * invRatio;
-            int srcIdx = (int)srcPos;
-            float frac = (float)(srcPos - srcIdx);
-            int nextIdx = Math.Min(srcIdx + 1, inputFrames - 1);
+        int excess = buffered - (int)((long)targetMs * format.AverageBytesPerSecond / 1000);
+        excess -= excess % format.BlockAlign;
+        if (excess <= 0) return;
 
-            for (int ch = 0; ch < channels; ch++)
-            {
-                float s1 = input[srcIdx * channels + ch];
-                float s2 = input[nextIdx * channels + ch];
-                _resampleBuffer[i * channels + ch] = s1 + (s2 - s1) * frac;
-            }
-        }
-
-        return outputCount;
+        EnsureSize(ref _discardBuffer, excess);
+        provider.Read(_discardBuffer, 0, excess);
     }
 
-    /// Returns estimated total device latency in ms.
-    /// Bluetooth: ~180ms (codec + transport), Wired: ~10ms.
-    public long GetEstimatedLatencyMs()
+    private static void EnsureSize<T>(ref T[] buffer, int size)
     {
-        return IsBluetooth ? BluetoothLatencyEstimateMs : WiredLatencyEstimateMs;
+        if (buffer.Length < size) buffer = new T[size];
     }
 
     public void Stop()
     {
         lock (_writeLock)
         {
-            _output?.Stop();
-            RestoreEndpointVolume();
+            ReleaseOutput();
+            ErrorMessage = string.Empty;
         }
     }
 
+    /// <summary>Must be called under the write lock.</summary>
+    private void ReleaseOutput()
+    {
+        RestoreEndpointVolume();
+        var output = _output;
+        _output = null;
+        _bufferedProvider = null;
+        _peak = 0f;
+        if (output == null) return;
+
+        output.PlaybackStopped -= OnPlaybackStopped;
+        // Dispose joins the playback thread, so keep it off the UI thread
+        Task.Run(() =>
+        {
+            try { output.Dispose(); } catch { }
+        });
+    }
+
     /// <summary>
-    /// Gradually scale device endpoint volume for boost above 100%.
-    /// At 100%: endpoint stays at original. At 500%: endpoint at max (1.0).
-    /// Linear interpolation between — no sudden jumps.
+    /// Above 100% the device's own volume is raised too: untouched at 100%, maximum at 500%.
+    /// Only while playing, and the original value is put back afterwards.
     /// </summary>
-    private void ApplyEndpointBoost()
+    private void UpdateEndpointBoost()
     {
         if (_endpointVolume == null) return;
+        if (_volume <= 1.0f || !_allowEndpointBoost || !IsPlaying)
+        {
+            RestoreEndpointVolume();
+            return;
+        }
+
         try
         {
-            if (_volume > 1.0f)
-            {
-                if (!_endpointBoosted)
-                {
-                    _savedEndpointVolume = _endpointVolume.MasterVolumeLevelScalar;
-                    _endpointBoosted = true;
-                }
-                float t = (_volume - 1.0f) / (MaxVolume - 1.0f);
-                float target = _savedEndpointVolume + (1.0f - _savedEndpointVolume) * t;
-                _endpointVolume.MasterVolumeLevelScalar = target;
-            }
-            else if (_endpointBoosted)
-            {
-                if (_savedEndpointVolume >= 0f)
-                    _endpointVolume.MasterVolumeLevelScalar = _savedEndpointVolume;
-                _endpointBoosted = false;
-            }
+            float original = _originalEndpointVolume ??= _endpointVolume.MasterVolumeLevelScalar;
+            float amount = (_volume - 1.0f) / (VolumeScale.MaxVolume - 1.0f);
+            _boostedEndpointVolume = original + (1.0f - original) * amount;
+            _endpointVolume.MasterVolumeLevelScalar = _boostedEndpointVolume;
         }
         catch { }
     }
 
     private void RestoreEndpointVolume()
     {
-        if (!_endpointBoosted || _endpointVolume == null || _savedEndpointVolume < 0f) return;
-        try { _endpointVolume.MasterVolumeLevelScalar = _savedEndpointVolume; } catch { }
-        _endpointBoosted = false;
+        if (_endpointVolume == null || _originalEndpointVolume is not float original) return;
+        _originalEndpointVolume = null;
+        try
+        {
+            // Leave it alone if the user changed the device volume in the meantime
+            if (Math.Abs(_endpointVolume.MasterVolumeLevelScalar - _boostedEndpointVolume) < 0.02f)
+                _endpointVolume.MasterVolumeLevelScalar = original;
+        }
+        catch { }
     }
 
     public void Dispose()
     {
-        WasapiOut? outputToDispose = null;
-        lock (_writeLock)
-        {
-            RestoreEndpointVolume();
-            outputToDispose = _output;
-            _output = null;
-            _bufferedProvider = null;
-        }
-
-        if (outputToDispose != null)
-        {
-            System.Threading.Tasks.Task.Run(() =>
-            {
-                try
-                {
-                    outputToDispose.Stop();
-                    outputToDispose.Dispose();
-                }
-                catch { }
-            });
-        }
+        Stop();
+        try { _device.Dispose(); } catch { }
     }
 }

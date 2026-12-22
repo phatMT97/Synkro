@@ -1,62 +1,76 @@
 namespace Synkro.Core;
 
+/// <summary>
+/// Delay line for interleaved audio. The ring keeps its history when the delay changes and
+/// cross-fades between the old and new read position, so tuning by ear while music is playing
+/// does not produce gaps or clicks.
+/// <see cref="Process"/> must be called from one thread at a time; <see cref="UpdateDelay"/>
+/// may be called from any thread.
+/// </summary>
 public class DelayBuffer
 {
-    private class BufferState
-    {
-        public float[] Buffer;
-        public int WritePos;
-        public int ReadPos;
-        public int DelaySamples;
+    public const int MaxDelayMs = 1000;
+    private const int FadeMs = 10;
 
-        public BufferState(int delaySamples)
-        {
-            DelaySamples = delaySamples;
-            Buffer = new float[Math.Max(delaySamples * 2, 1)];
-            WritePos = delaySamples;
-            ReadPos = 0;
-        }
-    }
-
-    private volatile BufferState _state;
+    private readonly float[] _ring;
     private readonly int _sampleRate;
     private readonly int _channels;
+    private readonly int _fadeFrames;
+    private int _writePos;
+    private int _currentDelay;          // samples, always a whole number of frames
+    private volatile int _targetDelay;  // samples, picked up at the next Process call
 
     public DelayBuffer(int sampleRate, int channels, int delayMs)
     {
         _sampleRate = sampleRate;
         _channels = channels;
-        _state = new BufferState(MsToSamples(delayMs));
+        _fadeFrames = Math.Max(1, sampleRate * FadeMs / 1000);
+        _ring = new float[MsToSamples(MaxDelayMs) + channels];
+        _currentDelay = _targetDelay = MsToSamples(delayMs);
     }
 
+    /// <summary>Input and output may be the same array.</summary>
     public void Process(float[] input, float[] output, int count)
     {
-        var state = _state; // snapshot
-
-        if (state.DelaySamples == 0)
-        {
-            Array.Copy(input, output, count);
-            return;
-        }
+        int oldDelay = _currentDelay;
+        int newDelay = _targetDelay;
+        int fadeFrames = oldDelay == newDelay ? 0 : Math.Min(_fadeFrames, count / _channels);
 
         for (int i = 0; i < count; i++)
         {
-            state.Buffer[state.WritePos] = input[i];
-            output[i] = state.Buffer[state.ReadPos];
+            _ring[_writePos] = input[i];
+            float sample = ReadBehind(newDelay);
 
-            state.WritePos = (state.WritePos + 1) % state.Buffer.Length;
-            state.ReadPos = (state.ReadPos + 1) % state.Buffer.Length;
+            int frame = i / _channels;
+            if (frame < fadeFrames)
+            {
+                float t = (float)frame / fadeFrames;
+                sample = ReadBehind(oldDelay) * (1f - t) + sample * t;
+            }
+
+            output[i] = sample;
+            if (++_writePos == _ring.Length) _writePos = 0;
         }
+
+        if (count > 0) _currentDelay = newDelay;
     }
 
-    public void UpdateDelay(int delayMs)
+    public void UpdateDelay(int delayMs) => _targetDelay = MsToSamples(delayMs);
+
+    /// <summary>Drops the history. Call from the processing thread.</summary>
+    public void Clear() => Array.Clear(_ring);
+
+    private float ReadBehind(int delay)
     {
-        var newState = new BufferState(MsToSamples(delayMs));
-        Interlocked.Exchange(ref _state, newState);
+        int pos = _writePos - delay;
+        if (pos < 0) pos += _ring.Length;
+        return _ring[pos];
     }
 
+    /// <summary>
+    /// Rounds to whole frames. Rounding to samples instead would swap left and right whenever
+    /// the result is odd (e.g. 5 ms at 44.1 kHz stereo = 441 samples).
+    /// </summary>
     private int MsToSamples(int ms)
-    {
-        return _sampleRate * _channels * ms / 1000;
-    }
+        => _sampleRate * Math.Clamp(ms, 0, MaxDelayMs) / 1000 * _channels;
 }

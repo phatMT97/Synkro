@@ -1,30 +1,19 @@
-using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
 namespace Synkro.Core;
 
+/// <summary>Fans captured audio out to every output channel and keeps their delays aligned.</summary>
 public class AudioRouter : IDisposable
 {
     private readonly AudioCaptureEngine _captureEngine;
     private readonly List<AudioOutputChannel> _channels = new();
     private readonly object _lock = new();
-    private volatile AudioOutputChannel[] _channelSnapshot = Array.Empty<AudioOutputChannel>();
+    // Read by the capture thread without locking
+    private volatile AudioOutputChannel[] _snapshot = Array.Empty<AudioOutputChannel>();
 
-    public IReadOnlyList<AudioOutputChannel> Channels
-    {
-        get { lock (_lock) return _channels.ToList(); }
-    }
-
-    /// <summary>
-    /// Set this to the capture source device ID so auto-delay accounts for its latency.
-    /// When capturing from a high-latency device (e.g. BT), output devices need extra
-    /// delay to stay in sync with the native playback on the capture source.
-    /// </summary>
-    public string? CaptureSourceDeviceId { get; set; }
-
-    /// <summary>L/R channel mode applied to the capture source before routing.</summary>
-    public ChannelMode CaptureChannelMode { get; set; } = ChannelMode.Stereo;
-    public int CaptureChannels { get; set; } = 2;
+    private WaveFormat? _format; // non-null while running
+    private string? _sourceDeviceId;
+    private int _sourceLatencyMs;
 
     public AudioRouter(AudioCaptureEngine captureEngine)
     {
@@ -32,148 +21,106 @@ public class AudioRouter : IDisposable
         _captureEngine.DataAvailable += OnCaptureDataAvailable;
     }
 
-    /// <summary>
-    /// Rebuilds the volatile snapshot used by the capture callback (lock-free read path).
-    /// Must be called under _lock.
-    /// </summary>
-    private void UpdateSnapshot()
+    /// <param name="sourceDeviceId">Outputs on this device are not played: loopback would capture
+    /// them again and build up an echo, and the source already plays the audio itself.</param>
+    /// <param name="sourceLatencyMs">Native latency of the source, so outputs can wait for it.</param>
+    public void Start(WaveFormat format, string? sourceDeviceId, int sourceLatencyMs)
     {
-        _channelSnapshot = _channels.ToArray();
+        lock (_lock)
+        {
+            _format = format;
+            _sourceDeviceId = sourceDeviceId;
+            _sourceLatencyMs = sourceLatencyMs;
+
+            foreach (var channel in _channels)
+                StartChannel(channel);
+            ApplyAutoDelay();
+        }
     }
 
-    public AudioOutputChannel AddDevice(MMDevice device)
+    public void Stop()
     {
-        var channel = new AudioOutputChannel(device);
-
-        if (_captureEngine.WaveFormat != null)
+        lock (_lock)
         {
-            channel.Initialize(_captureEngine.WaveFormat);
+            _format = null;
+            _sourceDeviceId = null;
+            foreach (var channel in _channels)
+            {
+                channel.Stop();
+                channel.IsSource = false;
+            }
         }
+    }
 
+    /// <summary>Adds a channel and, when routing is running, starts it right away.</summary>
+    public void AddChannel(AudioOutputChannel channel)
+    {
         lock (_lock)
         {
             _channels.Add(channel);
-            UpdateSnapshot();
-        }
-        return channel;
-    }
-
-    public void RemoveDevice(string deviceId)
-    {
-        lock (_lock)
-        {
-            var channel = _channels.Find(c => c.DeviceId == deviceId);
-            if (channel != null)
-            {
-                channel.Stop();
-                channel.Dispose();
-                _channels.Remove(channel);
-                UpdateSnapshot();
-            }
+            if (_format != null) StartChannel(channel);
+            ApplyAutoDelay();
+            _snapshot = _channels.ToArray();
         }
     }
 
-    public void InitializeAll()
+    /// <summary>Removes and disposes a channel.</summary>
+    public void RemoveChannel(AudioOutputChannel channel)
     {
-        if (_captureEngine.WaveFormat == null) return;
-
         lock (_lock)
         {
-            foreach (var channel in _channels)
-            {
-                channel.Initialize(_captureEngine.WaveFormat);
-            }
+            if (!_channels.Remove(channel)) return;
+            _snapshot = _channels.ToArray();
+            ApplyAutoDelay();
         }
+        channel.Dispose();
+    }
 
-        ApplyAutoDelay();
+    private void StartChannel(AudioOutputChannel channel)
+    {
+        channel.IsSource = channel.DeviceId == _sourceDeviceId;
+        if (channel.IsSource)
+        {
+            channel.Stop();
+            return;
+        }
+        channel.Initialize(_format!);
+        channel.Start();
     }
 
     public void ApplyAutoDelay()
     {
         lock (_lock)
         {
-            var active = _channels.Where(c => c.IsEnabled).ToList();
-            if (active.Count == 0) return;
+            var outputs = _channels.Where(c => !c.IsSource).ToList();
+            var delays = DelayCalculator.Compute(
+                outputs.Select(c => new OutputTiming(c.EstimatedLatencyMs, c.FineTuneMs)).ToList(),
+                _format != null ? _sourceLatencyMs : 0);
 
-            long captureLatency = 0;
-            if (CaptureSourceDeviceId != null)
-            {
-                var captureCh = _channels.FirstOrDefault(c => c.DeviceId == CaptureSourceDeviceId);
-                if (captureCh != null)
-                    captureLatency = captureCh.GetEstimatedLatencyMs();
-            }
-
-            long maxLatency = Math.Max(captureLatency,
-                active.Max(c => c.GetEstimatedLatencyMs()));
-
-            foreach (var channel in active)
-            {
-                long deviceLatency = channel.GetEstimatedLatencyMs();
-                int autoMs = (int)(maxLatency - deviceLatency);
-                channel.DelayMs = Math.Max(0, autoMs + channel.FineTuneMs);
-            }
+            for (int i = 0; i < outputs.Count; i++)
+                outputs[i].DelayMs = delays[i];
         }
     }
 
-    public void StartAll()
+    private void OnCaptureDataAvailable(float[] samples, int count)
     {
-        lock (_lock)
+        foreach (var channel in _snapshot)
         {
-            foreach (var channel in _channels)
-            {
-                if (channel.IsEnabled)
-                    channel.Start();
-            }
-        }
-    }
-
-    public void StopAll()
-    {
-        lock (_lock)
-        {
-            foreach (var channel in _channels)
-                channel.Stop();
-        }
-    }
-
-    private void OnCaptureDataAvailable(object? sender, float[] samples)
-    {
-        float[] workSamples = samples;
-
-        // Source-level L/R filter: Left=index 0, Right=index 1 (standard PCM)
-        if (CaptureChannelMode != ChannelMode.Stereo && CaptureChannels >= 2)
-        {
-            workSamples = new float[samples.Length];
-            Array.Copy(samples, workSamples, samples.Length);
-
-            int srcCh = CaptureChannelMode == ChannelMode.Left ? 0 : 1;
-            for (int i = 0; i < workSamples.Length; i += CaptureChannels)
-            {
-                float sample = workSamples[i + srcCh];
-                for (int ch = 0; ch < CaptureChannels; ch++)
-                    workSamples[i + ch] = sample;
-            }
-        }
-
-        // Read volatile snapshot — no lock needed on the hot path
-        var snapshot = _channelSnapshot;
-
-        foreach (var channel in snapshot)
-        {
-            if (channel.IsEnabled && channel.IsPlaying)
-                channel.WriteSamples(workSamples, workSamples.Length);
+            if (channel.IsPlaying)
+                channel.WriteSamples(samples, count);
         }
     }
 
     public void Dispose()
     {
-        StopAll();
+        _captureEngine.DataAvailable -= OnCaptureDataAvailable;
         lock (_lock)
         {
+            _format = null;
             foreach (var channel in _channels)
                 channel.Dispose();
             _channels.Clear();
-            UpdateSnapshot();
+            _snapshot = Array.Empty<AudioOutputChannel>();
         }
     }
 }

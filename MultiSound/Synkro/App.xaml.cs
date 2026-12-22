@@ -1,23 +1,41 @@
 using System.Drawing;
 using System.Windows;
+using System.Windows.Controls;
 using Hardcodet.Wpf.TaskbarNotification;
+using Synkro.Models;
+using Synkro.Services;
 using Synkro.ViewModels;
 
 namespace Synkro;
 
-public enum CloseAction { Minimize, Exit, Cancel }
-
 public partial class App : Application
 {
+    private const string InstanceName = @"Local\Synkro.SingleInstance";
+    private const string ShowSignalName = @"Local\Synkro.ShowWindow";
+
+    private Mutex? _instanceMutex;
+    private EventWaitHandle? _showSignal;
     private TaskbarIcon? _trayIcon;
     private MainWindow? _mainWindow;
     private MainViewModel? _viewModel;
+    private bool _isExiting;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
-        // Global exception handlers to prevent silent crashes
+        // Two instances would play everything twice, so bring up the running one instead
+        _showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSignalName);
+        _instanceMutex = new Mutex(true, InstanceName, out bool isFirstInstance);
+        if (!isFirstInstance)
+        {
+            _showSignal.Set();
+            Shutdown();
+            return;
+        }
+        ThreadPool.RegisterWaitForSingleObject(_showSignal,
+            (_, _) => Dispatcher.BeginInvoke(ShowWindow), null, Timeout.Infinite, executeOnlyOnce: false);
+
         DispatcherUnhandledException += (_, args) =>
         {
             MessageBox.Show($"Error: {args.Exception}", "Synkro Error",
@@ -34,48 +52,21 @@ public partial class App : Application
 
         try
         {
+            new StartupService().RefreshPath();
+
             _viewModel = new MainViewModel();
             _mainWindow = new MainWindow { DataContext = _viewModel };
+            _mainWindow.IsVisibleChanged += (_, _) => UpdateWindowVisibility();
+            _mainWindow.StateChanged += (_, _) => UpdateWindowVisibility();
+            _mainWindow.Closing += OnMainWindowClosing;
 
-            _trayIcon = new TaskbarIcon
-            {
-                ToolTipText = "Synkro",
-                MenuActivation = PopupActivationMode.RightClick
-            };
+            CreateTrayIcon();
 
-            // Load custom icon from embedded resource
-            var iconUri = new Uri("pack://application:,,,/icon.ico");
-            using var iconStream = GetResourceStream(iconUri)?.Stream;
-            _trayIcon.Icon = iconStream != null
-                ? new Icon(iconStream)
-                : SystemIcons.Application;
-            _trayIcon.TrayLeftMouseDown += (_, _) => ShowWindow();
+            if (!e.Args.Contains(StartupService.MinimizedArgument))
+                _mainWindow.Show();
 
-            var menu = new System.Windows.Controls.ContextMenu();
-            var openItem = new System.Windows.Controls.MenuItem { Header = "Open" };
-            openItem.Click += (_, _) => ShowWindow();
-            var exitItem = new System.Windows.Controls.MenuItem { Header = "Exit" };
-            exitItem.Click += (_, _) => ExitApp();
-            menu.Items.Add(openItem);
-            menu.Items.Add(exitItem);
-            _trayIcon.ContextMenu = menu;
-
-            _mainWindow.Closing += (_, args) =>
-            {
-                args.Cancel = true;
-                switch (ShowCloseDialog())
-                {
-                    case CloseAction.Minimize:
-                        _mainWindow.Hide();
-                        break;
-                    case CloseAction.Exit:
-                        args.Cancel = false;
-                        ExitApp();
-                        break;
-                }
-            };
-
-            _mainWindow.Show();
+            if (_viewModel.AutoStartPlayback && _viewModel.OutputSlots.Count > 0)
+                _viewModel.StartPlayback();
         }
         catch (Exception ex)
         {
@@ -85,122 +76,94 @@ public partial class App : Application
         }
     }
 
-    private CloseAction ShowCloseDialog()
+    private void CreateTrayIcon()
     {
-        var result = CloseAction.Cancel;
+        var startStopItem = new MenuItem { Command = _viewModel!.StartStopCommand };
+        var openItem = new MenuItem { Header = "Open" };
+        openItem.Click += (_, _) => ShowWindow();
+        var exitItem = new MenuItem { Header = "Exit" };
+        exitItem.Click += (_, _) => ExitApp();
 
-        // Reuse color palette from MainWindow.xaml resources
-        var res = _mainWindow!.Resources;
-        var bg = (System.Windows.Media.SolidColorBrush)res["BgBrush"];
-        var surface = (System.Windows.Media.SolidColorBrush)res["SurfaceBrush"];
-        var accent = (System.Windows.Media.SolidColorBrush)res["AccentBrush"];
-        var text = (System.Windows.Media.SolidColorBrush)res["TextBrush"];
-        var border = (System.Windows.Media.SolidColorBrush)res["BorderBrush"];
+        var menu = new ContextMenu();
+        menu.Items.Add(openItem);
+        menu.Items.Add(startStopItem);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(exitItem);
 
-        var dialog = new Window
+        using var iconStream = GetResourceStream(new Uri("pack://application:,,,/icon.ico"))?.Stream;
+        _trayIcon = new TaskbarIcon
         {
-            Width = 320, Height = 130,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Owner = _mainWindow,
-            ResizeMode = ResizeMode.NoResize,
-            WindowStyle = WindowStyle.None,
-            Background = bg,
+            Icon = iconStream != null ? new Icon(iconStream) : SystemIcons.Application,
+            MenuActivation = PopupActivationMode.RightClick,
+            ContextMenu = menu
         };
+        _trayIcon.TrayLeftMouseDown += (_, _) => ShowWindow();
 
-        var stack = new System.Windows.Controls.StackPanel { Margin = new Thickness(20) };
-
-        stack.Children.Add(new System.Windows.Controls.TextBlock
+        void Refresh()
         {
-            Text = "Minimize to tray or exit?",
-            Foreground = text,
-            FontSize = 14,
-            FontWeight = FontWeights.SemiBold,
-            Margin = new Thickness(0, 0, 0, 18)
-        });
-
-        var buttons = new System.Windows.Controls.StackPanel
+            startStopItem.Header = _viewModel.StartStopText;
+            _trayIcon.ToolTipText = $"Synkro: {_viewModel.StatusText}";
+        }
+        _viewModel.PropertyChanged += (_, args) =>
         {
-            Orientation = System.Windows.Controls.Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right
+            if (args.PropertyName is nameof(MainViewModel.StatusText) or nameof(MainViewModel.StartStopText))
+                Refresh();
         };
+        Refresh();
+    }
 
-        System.Windows.Controls.Button MakeBtn(string label, bool isPrimary = false)
+    private void UpdateWindowVisibility()
+        => _viewModel!.IsWindowVisible = _mainWindow!.IsVisible && _mainWindow.WindowState != WindowState.Minimized;
+
+    private void OnMainWindowClosing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        // WPF raises Closing again while shutting down; do not ask a second time
+        if (_isExiting) return;
+        e.Cancel = true;
+
+        var behavior = _viewModel!.CloseBehavior;
+        if (behavior == CloseBehavior.Ask)
         {
-            var normalBg = isPrimary ? accent : surface;
-            var hoverBg = isPrimary
-                ? (System.Windows.Media.SolidColorBrush)res["AccentHoverBrush"]
-                : border;
-
-            var btn = new System.Windows.Controls.Button
-            {
-                Content = label,
-                Width = 75, Height = 32,
-                Margin = new Thickness(0, 0, 8, 0),
-                Cursor = System.Windows.Input.Cursors.Hand,
-                FontSize = 12,
-            };
-
-            var template = new System.Windows.Controls.ControlTemplate(typeof(System.Windows.Controls.Button));
-            var bdFactory = new FrameworkElementFactory(typeof(System.Windows.Controls.Border));
-            bdFactory.Name = "bd";
-            bdFactory.SetValue(System.Windows.Controls.Border.BackgroundProperty, normalBg);
-            bdFactory.SetValue(System.Windows.Controls.Border.BorderBrushProperty,
-                isPrimary ? accent : border);
-            bdFactory.SetValue(System.Windows.Controls.Border.BorderThicknessProperty, new Thickness(1));
-            bdFactory.SetValue(System.Windows.Controls.Border.CornerRadiusProperty, new CornerRadius(6));
-            bdFactory.SetValue(System.Windows.Controls.Border.PaddingProperty, new Thickness(0));
-
-            var cpFactory = new FrameworkElementFactory(typeof(System.Windows.Controls.ContentPresenter));
-            cpFactory.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-            cpFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-            cpFactory.SetValue(System.Windows.Controls.TextBlock.ForegroundProperty, text);
-            bdFactory.AppendChild(cpFactory);
-
-            template.VisualTree = bdFactory;
-
-            var hoverTrigger = new System.Windows.Trigger
-            {
-                Property = System.Windows.Controls.Button.IsMouseOverProperty,
-                Value = true
-            };
-            hoverTrigger.Setters.Add(new Setter(
-                System.Windows.Controls.Border.BackgroundProperty, hoverBg, "bd"));
-            template.Triggers.Add(hoverTrigger);
-
-            btn.Template = template;
-            return btn;
+            var dialog = new CloseDialog { Owner = _mainWindow };
+            if (dialog.ShowDialog() != true) return;
+            behavior = dialog.Choice;
+            if (dialog.Remember) _viewModel.CloseBehavior = behavior;
         }
 
-        var yesBtn = MakeBtn("Yes", true);
-        yesBtn.Click += (_, _) => { result = CloseAction.Minimize; dialog.Close(); };
-
-        var exitBtn = MakeBtn("Exit");
-        exitBtn.Click += (_, _) => { result = CloseAction.Exit; dialog.Close(); };
-
-        var cancelBtn = MakeBtn("Cancel");
-        cancelBtn.Margin = new Thickness(0);
-        cancelBtn.Click += (_, _) => dialog.Close();
-
-        buttons.Children.Add(yesBtn);
-        buttons.Children.Add(exitBtn);
-        buttons.Children.Add(cancelBtn);
-        stack.Children.Add(buttons);
-
-        dialog.Content = stack;
-        dialog.ShowDialog();
-        return result;
+        if (behavior == CloseBehavior.Exit)
+            // A window cannot be closed from inside its own Closing event
+            Dispatcher.BeginInvoke(ExitApp);
+        else
+            _mainWindow!.Hide();
     }
 
     private void ShowWindow()
     {
-        _mainWindow?.Show();
-        _mainWindow?.Activate();
+        if (_mainWindow == null || _isExiting) return;
+        _mainWindow.Show();
+        if (_mainWindow.WindowState == WindowState.Minimized)
+            _mainWindow.WindowState = WindowState.Normal;
+        _mainWindow.Activate();
     }
 
     private void ExitApp()
     {
+        Cleanup();
+        Shutdown();
+    }
+
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        // Signing out or shutting down: save and restore device volumes without asking
+        Cleanup();
+        base.OnSessionEnding(e);
+    }
+
+    private void Cleanup()
+    {
+        if (_isExiting) return;
+        _isExiting = true;
         _viewModel?.Dispose();
         _trayIcon?.Dispose();
-        Shutdown();
     }
 }

@@ -1,606 +1,565 @@
 using System.Collections.ObjectModel;
-using System.ComponentModel;
-using System.Runtime.CompilerServices;
 using System.Windows.Input;
+using System.Windows.Threading;
+using NAudio.CoreAudioApi;
 using Synkro.Core;
 using Synkro.Models;
 using Synkro.Services;
-using NAudio.CoreAudioApi;
 
 namespace Synkro.ViewModels;
 
-public class ChannelViewModel : INotifyPropertyChanged
+public enum PlaybackStatus
 {
-    private AudioOutputChannel? _channel;
-    private readonly AudioRouter _router;
-    private readonly DeviceMonitorService _deviceMonitor;
-    private readonly Action _onSettingsChanged;
-    private string _selectedDeviceId = string.Empty;
-    private int _fineTuneMs;
-
-    public ObservableCollection<DeviceInfo> AvailableDevices { get; }
-
-    public string SelectedDeviceId
-    {
-        get => _selectedDeviceId;
-        set
-        {
-            if (_selectedDeviceId == value) return;
-            var oldId = _selectedDeviceId;
-            _selectedDeviceId = value;
-            OnPropertyChanged();
-            OnDeviceChanged(oldId);
-        }
-    }
-
-    public string DeviceId => _channel?.DeviceId ?? string.Empty;
-    public string Name => _channel != null
-        ? (_channel.IsBluetooth ? $"{_channel.FriendlyName} [BT]" : _channel.FriendlyName)
-        : string.Empty;
-    public bool IsBluetooth => _channel?.IsBluetooth ?? false;
-    public string ErrorMessage => _channel?.ErrorMessage ?? string.Empty;
-
-    /// <summary>User-set base volume. System volume scaling applies on top.</summary>
-    public float BaseVolume { get; set; } = 1.0f;
-
-    public float Volume
-    {
-        get => _channel?.Volume ?? 1.0f;
-        set
-        {
-            if (_channel == null) return;
-            _channel.Volume = value;
-            BaseVolume = value; // user manually set → update base
-            OnPropertyChanged();
-            _onSettingsChanged();
-        }
-    }
-
-    /// <summary>Set volume from system sync without updating BaseVolume.</summary>
-    public void SetSyncedVolume(float vol)
-    {
-        if (_channel == null) return;
-        _channel.Volume = vol;
-        OnPropertyChanged(nameof(Volume));
-    }
-
-    public int FineTuneMs
-    {
-        get => _fineTuneMs;
-        set
-        {
-            _fineTuneMs = value;
-            if (_channel != null)
-            {
-                _channel.FineTuneMs = value;
-                _router.ApplyAutoDelay();
-            }
-            OnPropertyChanged();
-            OnPropertyChanged(nameof(DelayMs));
-            _onSettingsChanged();
-        }
-    }
-
-    public int DelayMs => _channel?.DelayMs ?? 0;
-
-    public ChannelMode ChannelMode
-    {
-        get => _channel?.ChannelMode ?? ChannelMode.Stereo;
-        set
-        {
-            if (_channel == null) return;
-            _channel.ChannelMode = value;
-            OnPropertyChanged();
-            OnPropertyChanged(nameof(IsStereo));
-            OnPropertyChanged(nameof(IsLeft));
-            OnPropertyChanged(nameof(IsRight));
-            _onSettingsChanged();
-        }
-    }
-
-    public bool IsStereo
-    {
-        get => ChannelMode == ChannelMode.Stereo;
-        set { if (value) ChannelMode = ChannelMode.Stereo; }
-    }
-
-    public bool IsLeft
-    {
-        get => ChannelMode == ChannelMode.Left;
-        set { if (value) ChannelMode = ChannelMode.Left; }
-    }
-
-    public bool IsRight
-    {
-        get => ChannelMode == ChannelMode.Right;
-        set { if (value) ChannelMode = ChannelMode.Right; }
-    }
-
-    public ChannelViewModel(AudioRouter router, DeviceMonitorService deviceMonitor,
-        ObservableCollection<DeviceInfo> availableDevices, Action onSettingsChanged)
-    {
-        _router = router;
-        _deviceMonitor = deviceMonitor;
-        AvailableDevices = availableDevices;
-        _onSettingsChanged = onSettingsChanged;
-    }
-
-    /// <summary>
-    /// Attach to an existing router channel (used during load).
-    /// </summary>
-    public void AttachChannel(AudioOutputChannel channel)
-    {
-        _channel = channel;
-        _selectedDeviceId = channel.DeviceId;
-        _fineTuneMs = channel.FineTuneMs;
-        NotifyAllProperties();
-    }
-
-    private void OnDeviceChanged(string oldDeviceId)
-    {
-        if (!string.IsNullOrEmpty(oldDeviceId))
-        {
-            _channel?.Stop();
-            _router.RemoveDevice(oldDeviceId);
-            _channel = null;
-        }
-
-        if (string.IsNullOrEmpty(_selectedDeviceId)) return;
-
-        var mmDevice = _deviceMonitor.GetDeviceById(_selectedDeviceId);
-        if (mmDevice == null) return;
-
-        var channel = _router.AddDevice(mmDevice);
-        channel.Volume = Volume;
-        channel.FineTuneMs = _fineTuneMs;
-        channel.ChannelMode = ChannelMode;
-        channel.IsEnabled = true;
-        _channel = channel;
-
-        NotifyAllProperties();
-        _onSettingsChanged();
-    }
-
-    public void RefreshDelay()
-    {
-        OnPropertyChanged(nameof(DelayMs));
-    }
-
-    private void NotifyAllProperties()
-    {
-        OnPropertyChanged(nameof(DeviceId));
-        OnPropertyChanged(nameof(Name));
-        OnPropertyChanged(nameof(IsBluetooth));
-        OnPropertyChanged(nameof(ErrorMessage));
-        OnPropertyChanged(nameof(Volume));
-        OnPropertyChanged(nameof(DelayMs));
-        OnPropertyChanged(nameof(FineTuneMs));
-        OnPropertyChanged(nameof(ChannelMode));
-        OnPropertyChanged(nameof(IsStereo));
-        OnPropertyChanged(nameof(IsLeft));
-        OnPropertyChanged(nameof(IsRight));
-    }
-
-    public event PropertyChangedEventHandler? PropertyChanged;
-    protected void OnPropertyChanged([CallerMemberName] string? name = null)
-        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    Stopped,
+    Playing,
+    /// <summary>The user wants playback, but the source is not available right now.</summary>
+    Waiting
 }
 
-public class RelayCommand : ICommand
+public class MainViewModel : ObservableObject, IDisposable
 {
-    private readonly Action _execute;
-    private readonly Func<bool>? _canExecute;
+    private const string AutoSourceId = "__default__";
 
-    public RelayCommand(Action execute, Func<bool>? canExecute = null)
-    {
-        _execute = execute;
-        _canExecute = canExecute;
-    }
-
-    public bool CanExecute(object? parameter) => _canExecute?.Invoke() ?? true;
-    public void Execute(object? parameter) => _execute();
-    public event EventHandler? CanExecuteChanged
-    {
-        add => CommandManager.RequerySuggested += value;
-        remove => CommandManager.RequerySuggested -= value;
-    }
-}
-
-public class CaptureDeviceItem
-{
-    public string Id { get; init; } = "";
-    public string Name { get; init; } = "";
-    public bool IsDefault { get; init; }
-    public override string ToString() => IsDefault ? $"{Name} (Default)" : Name;
-}
-
-public class MainViewModel : INotifyPropertyChanged, IDisposable
-{
-    private readonly AudioCaptureEngine _captureEngine;
-    private readonly AudioRouter _router;
-    private readonly DeviceMonitorService _deviceMonitor;
+    private readonly AudioCaptureEngine _captureEngine = new();
+    private readonly DeviceMonitorService _deviceMonitor = new();
+    private readonly VolumeSyncService _volumeSync = new();
+    private readonly StartupService _startup = new();
     private readonly SettingsService _settingsService;
-    private readonly VolumeSyncService _volumeSync;
-    private AppSettings _settings;
-    private bool _isPlaying;
-    private bool _volumeSyncEnabled;
-    private string _status = "Stopped";
-    private CaptureDeviceItem? _selectedCaptureDevice;
-    private float _pendingScale;
-    private System.Threading.Timer? _syncDebounce;
-    private System.Threading.Timer? _saveSettingsTimer;
+    private readonly AppSettings _settings;
 
+    private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
+    private readonly DispatcherTimer _saveTimer;
+    private readonly DispatcherTimer _recoveryTimer;
+    private readonly DispatcherTimer _noticeTimer;
+    private readonly DispatcherTimer _meterTimer;
+
+    private DeviceInfo _selectedSource;
+    private PlaybackStatus _status = PlaybackStatus.Stopped;
+    private string _statusDetail = string.Empty;
+    private string _notice = string.Empty;
+    private bool _isWindowVisible;
+    private bool _startWithWindows;
+    private bool _disposed;
+
+    public AudioRouter Router { get; }
     public ObservableCollection<ChannelViewModel> OutputSlots { get; } = new();
     public ObservableCollection<DeviceInfo> AvailableDevices { get; } = new();
-    public ObservableCollection<CaptureDeviceItem> CaptureDevices { get; } = new();
-
-    public bool IsPlaying
-    {
-        get => _isPlaying;
-        private set { _isPlaying = value; OnPropertyChanged(); OnPropertyChanged(nameof(StartStopText)); }
-    }
-
-    public string StartStopText => IsPlaying ? "Stop" : "Start";
-
-    public bool MinimizeToTray => _settings.MinimizeToTray;
-
-    public string Status
-    {
-        get => _status;
-        private set { _status = value; OnPropertyChanged(); }
-    }
-
-    public CaptureDeviceItem? SelectedCaptureDevice
-    {
-        get => _selectedCaptureDevice;
-        set
-        {
-            if (_selectedCaptureDevice?.Id == value?.Id) return;
-            _selectedCaptureDevice = value;
-            OnPropertyChanged();
-
-            if (value != null)
-            {
-                _settings.CaptureDeviceId = value.IsDefault ? null : value.Id;
-                SaveSettings();
-            }
-
-            if (IsPlaying)
-                RestartWithNewCaptureDevice();
-        }
-    }
-
-    public bool VolumeSyncEnabled
-    {
-        get => _volumeSyncEnabled;
-        set
-        {
-            _volumeSyncEnabled = value;
-            if (value)
-            {
-                _volumeSync.MarkReferenceVolume();
-                foreach (var slot in OutputSlots)
-                    slot.BaseVolume = slot.Volume;
-            }
-            OnPropertyChanged();
-        }
-    }
+    public ObservableCollection<DeviceInfo> CaptureDevices { get; } = new();
 
     public ICommand StartStopCommand { get; }
     public ICommand AddDeviceCommand { get; }
 
-    public MainViewModel()
+    public MainViewModel() : this(new SettingsService()) { }
+
+    public MainViewModel(SettingsService settingsService)
     {
-        _settingsService = new SettingsService();
-        _settings = _settingsService.Load();
-        _captureEngine = new AudioCaptureEngine();
-        _router = new AudioRouter(_captureEngine);
-        _deviceMonitor = new DeviceMonitorService();
-        _volumeSync = new VolumeSyncService();
+        _settingsService = settingsService;
+        _settings = settingsService.Load();
+        Router = new AudioRouter(_captureEngine);
 
         StartStopCommand = new RelayCommand(TogglePlayback);
         AddDeviceCommand = new RelayCommand(AddDevice);
 
-        _deviceMonitor.DeviceRemoved += OnDeviceRemoved;
-        _deviceMonitor.DeviceAdded += OnDeviceAdded;
-        _deviceMonitor.DefaultDeviceChanged += OnDefaultDeviceChanged;
-        _volumeSync.VolumeScaleChanged += OnSystemVolumeChanged;
-        _volumeSync.Start();
+        _saveTimer = CreateTimer(500, () => { _saveTimer!.Stop(); SaveNow(); });
+        _recoveryTimer = CreateTimer(2000, Recover);
+        _noticeTimer = CreateTimer(4000, () => { _noticeTimer!.Stop(); Notice = string.Empty; });
+        _meterTimer = CreateTimer(50, () => { foreach (var slot in OutputSlots) slot.UpdateLevel(); });
 
-        LoadCaptureDevices();
-        RefreshAvailableDevices();
-        LoadOutputSlots();
-    }
+        _startWithWindows = _startup.IsEnabled;
 
-    private void OnSystemVolumeChanged(object? sender, float scale)
-    {
-        if (!_volumeSyncEnabled) return;
+        foreach (var device in _deviceMonitor.GetOutputDevices())
+            AvailableDevices.Add(device);
 
-        _pendingScale = scale;
-        _syncDebounce?.Dispose();
-        _syncDebounce = new System.Threading.Timer(_ =>
-        {
-            System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
-            {
-                foreach (var slot in OutputSlots)
-                {
-                    float newVol = Math.Clamp(slot.BaseVolume * _pendingScale, 0f, AudioOutputChannel.MaxVolume);
-                    slot.SetSyncedVolume(newVol);
-                }
-            });
-        }, null, 15, Timeout.Infinite);
-    }
+        var auto = new DeviceInfo { Id = AutoSourceId, FriendlyName = "Auto (system default)" };
+        CaptureDevices.Add(auto);
+        foreach (var device in AvailableDevices)
+            CaptureDevices.Add(device);
+        _selectedSource = _settings.CaptureDeviceId is string sourceId
+            ? FindOrAddDevice(sourceId, _settings.CaptureDeviceName)
+            : auto;
 
-    private void LoadCaptureDevices()
-    {
-        CaptureDevices.Clear();
-
-        using var enumerator = new MMDeviceEnumerator();
-
-        // "Auto" option uses the system default
-        CaptureDevices.Add(new CaptureDeviceItem
-        {
-            Id = "__default__",
-            Name = "Auto (System Default)",
-            IsDefault = true
-        });
-
-        foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
-        {
-            CaptureDevices.Add(new CaptureDeviceItem
-            {
-                Id = device.ID,
-                Name = device.FriendlyName,
-                IsDefault = false
-            });
-        }
-
-        // Restore saved selection
-        if (_settings.CaptureDeviceId != null)
-        {
-            var saved = CaptureDevices.FirstOrDefault(d => d.Id == _settings.CaptureDeviceId);
-            _selectedCaptureDevice = saved ?? CaptureDevices[0];
-        }
-        else
-        {
-            _selectedCaptureDevice = CaptureDevices[0]; // Auto
-        }
-    }
-
-    private void RefreshAvailableDevices()
-    {
-        AvailableDevices.Clear();
-        var devices = _deviceMonitor.GetOutputDevices();
-        foreach (var d in devices)
-            AvailableDevices.Add(d);
-    }
-
-    private void LoadOutputSlots()
-    {
         foreach (var slotSettings in _settings.OutputSlots)
         {
-            // Verify the device still exists
-            if (!AvailableDevices.Any(d => d.Id == slotSettings.DeviceId))
-                continue;
+            if (string.IsNullOrEmpty(slotSettings.DeviceId) || IsDeviceInUse(slotSettings.DeviceId)) continue;
+            var device = FindOrAddDevice(slotSettings.DeviceId, slotSettings.DeviceName);
+            OutputSlots.Add(new ChannelViewModel(this, device, slotSettings));
+        }
 
-            var mmDevice = _deviceMonitor.GetDeviceById(slotSettings.DeviceId);
-            if (mmDevice == null) continue;
+        if (_settings.VolumeSyncEnabled) _volumeSync.Start();
+        ApplySystemVolume();
+        foreach (var slot in OutputSlots) slot.Attach();
+        RefreshSlots();
 
-            var channel = _router.AddDevice(mmDevice);
-            channel.Volume = slotSettings.Volume;
-            channel.FineTuneMs = slotSettings.FineTuneMs;
-            channel.ChannelMode = (ChannelMode)slotSettings.ChannelMode;
-            channel.IsEnabled = true;
+        _captureEngine.Failed += (_, _) => Post(OnCaptureFailed);
+        _deviceMonitor.DeviceChanged += id => Post(() => OnDeviceChanged(id));
+        _deviceMonitor.DefaultDeviceChanged += _ => Post(OnDefaultDeviceChanged);
+        _volumeSync.LevelChanged += () => Post(ApplySystemVolume);
+    }
 
-            var vm = new ChannelViewModel(_router, _deviceMonitor, AvailableDevices, SaveSettings);
-            vm.AttachChannel(channel);
-            OutputSlots.Add(vm);
+    private static DispatcherTimer CreateTimer(int intervalMs, Action tick)
+    {
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(intervalMs) };
+        timer.Tick += (_, _) => tick();
+        return timer;
+    }
+
+    /// <summary>
+    /// Queues work on the UI thread without waiting for it. Audio callbacks must never block on
+    /// the UI thread, which may itself be waiting for them to finish.
+    /// </summary>
+    public void Post(Action action) => _dispatcher.BeginInvoke(() =>
+    {
+        if (!_disposed) action();
+    });
+
+    #region Status
+
+    public PlaybackStatus Status
+    {
+        get => _status;
+        private set
+        {
+            if (!SetProperty(ref _status, value)) return;
+            OnPropertyChanged(nameof(IsRunning));
+            OnPropertyChanged(nameof(StartStopText));
+            UpdateMeterTimer();
         }
     }
 
-    private string GetActiveCaptureDeviceId()
+    /// <summary>True while playing or waiting for the source to come back.</summary>
+    public bool IsRunning => _status != PlaybackStatus.Stopped;
+
+    public string StartStopText => IsRunning ? "Stop" : "Start";
+
+    public string StatusText => _notice.Length > 0 ? _notice : _status switch
     {
-        if (_selectedCaptureDevice == null || _selectedCaptureDevice.IsDefault)
+        PlaybackStatus.Playing => "Playing system audio",
+        PlaybackStatus.Waiting => _statusDetail,
+        _ => "Stopped"
+    };
+
+    private string Notice
+    {
+        set
         {
-            using var enumerator = new MMDeviceEnumerator();
+            _notice = value;
+            OnPropertyChanged(nameof(HasNotice));
+            OnPropertyChanged(nameof(StatusText));
+        }
+    }
+
+    public bool HasNotice => _notice.Length > 0;
+
+    /// <summary>Shows a short message in place of the status for a few seconds.</summary>
+    public void ShowNotice(string message)
+    {
+        Notice = message;
+        _noticeTimer.Stop();
+        _noticeTimer.Start();
+    }
+
+    private void SetStatus(PlaybackStatus status, string detail = "")
+    {
+        _statusDetail = detail;
+        Status = status;
+        OnPropertyChanged(nameof(StatusText));
+    }
+
+    /// <summary>The level meters only need updating while someone can see them.</summary>
+    public bool IsWindowVisible
+    {
+        get => _isWindowVisible;
+        set { _isWindowVisible = value; UpdateMeterTimer(); }
+    }
+
+    private void UpdateMeterTimer()
+    {
+        bool needed = _isWindowVisible && _status == PlaybackStatus.Playing;
+        if (needed == _meterTimer.IsEnabled) return;
+        if (needed)
+        {
+            _meterTimer.Start();
+            return;
+        }
+        _meterTimer.Stop();
+        foreach (var slot in OutputSlots) slot.ClearLevel();
+    }
+
+    #endregion
+
+    #region Options
+
+    public bool VolumeSyncEnabled
+    {
+        get => _settings.VolumeSyncEnabled;
+        set
+        {
+            if (_settings.VolumeSyncEnabled == value) return;
+            _settings.VolumeSyncEnabled = value;
+            if (value) _volumeSync.Start(); else _volumeSync.Stop();
+            ApplySystemVolume();
+            OnPropertyChanged();
+            SaveSettings();
+        }
+    }
+
+    public string VolumeSyncText => VolumeSyncEnabled
+        ? $"Follow system volume ({_volumeSync.Level:P0})"
+        : "Follow system volume";
+
+    public bool AutoStartPlayback
+    {
+        get => _settings.AutoStartPlayback;
+        set
+        {
+            if (_settings.AutoStartPlayback == value) return;
+            _settings.AutoStartPlayback = value;
+            OnPropertyChanged();
+            SaveSettings();
+        }
+    }
+
+    public bool StartWithWindows
+    {
+        get => _startWithWindows;
+        set
+        {
+            if (_startWithWindows == value) return;
             try
             {
-                using var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                return device.ID;
+                _startup.SetEnabled(value);
+                _startWithWindows = value;
             }
-            catch { return ""; }
+            catch (Exception ex)
+            {
+                ShowNotice($"Could not change startup setting: {ex.Message}");
+            }
+            OnPropertyChanged();
         }
-        return _selectedCaptureDevice.Id;
     }
 
-    private MMDevice? GetSelectedCaptureMMDevice()
+    public CloseBehavior CloseBehavior
     {
-        if (_selectedCaptureDevice == null || _selectedCaptureDevice.IsDefault)
-            return null; // null = use default
-        return _deviceMonitor.GetDeviceById(_selectedCaptureDevice.Id);
-    }
-
-    public void AddDevice()
-    {
-        // Pick the first available device that's not already used
-        var usedIds = OutputSlots.Select(s => s.DeviceId).ToHashSet();
-        var firstAvailable = AvailableDevices.FirstOrDefault(d => !usedIds.Contains(d.Id));
-
-        if (firstAvailable == null && AvailableDevices.Count > 0)
-            firstAvailable = AvailableDevices[0]; // allow duplicates if all are used
-
-        if (firstAvailable == null) return;
-
-        var mmDevice = _deviceMonitor.GetDeviceById(firstAvailable.Id);
-        if (mmDevice == null) return;
-
-        var channel = _router.AddDevice(mmDevice);
-        channel.IsEnabled = true;
-
-        if (IsPlaying && _captureEngine.WaveFormat != null)
+        get => _settings.CloseBehavior;
+        set
         {
-            channel.Initialize(_captureEngine.WaveFormat);
-            channel.Start();
-            _router.ApplyAutoDelay();
+            if (_settings.CloseBehavior == value) return;
+            _settings.CloseBehavior = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(CloseAsks));
+            OnPropertyChanged(nameof(CloseMinimizes));
+            OnPropertyChanged(nameof(CloseExits));
+            SaveSettings();
+        }
+    }
+
+    public bool CloseAsks { get => CloseBehavior == CloseBehavior.Ask; set { if (value) CloseBehavior = CloseBehavior.Ask; } }
+    public bool CloseMinimizes { get => CloseBehavior == CloseBehavior.MinimizeToTray; set { if (value) CloseBehavior = CloseBehavior.MinimizeToTray; } }
+    public bool CloseExits { get => CloseBehavior == CloseBehavior.Exit; set { if (value) CloseBehavior = CloseBehavior.Exit; } }
+
+    /// <summary>
+    /// Scales every output by the system volume. The default device is left out because Windows
+    /// already applies that volume to it.
+    /// </summary>
+    private void ApplySystemVolume()
+    {
+        float gain = VolumeSyncEnabled ? _volumeSync.Level : 1f;
+        foreach (var slot in OutputSlots)
+        {
+            bool isFollowed = VolumeSyncEnabled && slot.DeviceId == _volumeSync.DeviceId;
+            slot.SetSystemVolume(isFollowed ? 1f : gain, allowEndpointBoost: !isFollowed);
+        }
+        OnPropertyChanged(nameof(VolumeSyncText));
+    }
+
+    #endregion
+
+    #region Devices
+
+    public MMDevice? GetActiveOutput(string id) => _deviceMonitor.GetActiveOutput(id);
+
+    public bool IsDeviceInUse(string deviceId) => OutputSlots.Any(s => s.DeviceId == deviceId);
+
+    /// <summary>Finds a listed device, or lists it as disconnected so its settings are kept.</summary>
+    private DeviceInfo FindOrAddDevice(string id, string? name)
+    {
+        var device = AvailableDevices.FirstOrDefault(d => d.Id == id);
+        if (device == null)
+        {
+            device = new DeviceInfo { Id = id, FriendlyName = name ?? "Unknown device", IsActive = false };
+            AvailableDevices.Add(device);
+            CaptureDevices.Add(device);
+        }
+        return device;
+    }
+
+    /// <summary>Forgets unplugged devices that nothing refers to any more.</summary>
+    private void PruneDevices()
+    {
+        var unused = AvailableDevices
+            .Where(d => !d.IsActive && d != _selectedSource && !IsDeviceInUse(d.Id))
+            .ToList();
+        foreach (var device in unused)
+        {
+            AvailableDevices.Remove(device);
+            CaptureDevices.Remove(device);
+        }
+    }
+
+    public DeviceInfo SelectedSource
+    {
+        get => _selectedSource;
+        set
+        {
+            if (value == null || value == _selectedSource) return;
+            _selectedSource = value;
+            OnPropertyChanged();
+
+            bool isAuto = value.Id == AutoSourceId;
+            _settings.CaptureDeviceId = isAuto ? null : value.Id;
+            _settings.CaptureDeviceName = isAuto ? null : value.FriendlyName;
+            SaveSettings();
+
+            if (IsRunning) StartPlayback();
+            Post(PruneDevices);
+        }
+    }
+
+    private void AddDevice()
+    {
+        // Prefer a device that is not the source, because that one will not be played to
+        string? sourceId = _selectedSource.Id == AutoSourceId
+            ? _deviceMonitor.GetDefaultOutputId()
+            : _selectedSource.Id;
+        var device = AvailableDevices
+            .Where(d => d.IsActive && !IsDeviceInUse(d.Id))
+            .OrderBy(d => d.Id == sourceId)
+            .FirstOrDefault();
+
+        if (device == null)
+        {
+            ShowNotice("All output devices are already added");
+            return;
         }
 
-        var vm = new ChannelViewModel(_router, _deviceMonitor, AvailableDevices, SaveSettings);
-        vm.AttachChannel(channel);
-        OutputSlots.Add(vm);
-        SaveSettings();
+        var slot = new ChannelViewModel(this, device, new OutputSlotSettings());
+        OutputSlots.Add(slot);
+        ApplySystemVolume();
+        slot.Attach();
+        AfterSlotsChanged();
     }
 
-    public void RemoveDevice(ChannelViewModel slot)
+    public void RemoveSlot(ChannelViewModel slot)
     {
-        var deviceId = slot.DeviceId;
         OutputSlots.Remove(slot);
-        if (!string.IsNullOrEmpty(deviceId))
-            _router.RemoveDevice(deviceId);
-        SaveSettings();
+        slot.Detach();
+        AfterSlotsChanged();
     }
+
+    public void OnSlotDeviceChanged(ChannelViewModel slot)
+    {
+        ApplySystemVolume();
+        slot.ResetRetries();
+        slot.Attach();
+        AfterSlotsChanged();
+    }
+
+    public void OnFineTuneChanged()
+    {
+        Router.ApplyAutoDelay();
+        RefreshSlots();
+    }
+
+    private void AfterSlotsChanged()
+    {
+        RefreshSlots();
+        ScheduleRecovery();
+        SaveSettings();
+        Post(PruneDevices);
+    }
+
+    /// <summary>Delays depend on all outputs together, so refresh every card.</summary>
+    private void RefreshSlots()
+    {
+        foreach (var slot in OutputSlots) slot.RefreshStatus();
+    }
+
+    private void OnDeviceChanged(string deviceId)
+    {
+        using var mmDevice = _deviceMonitor.GetActiveOutput(deviceId);
+        var device = AvailableDevices.FirstOrDefault(d => d.Id == deviceId);
+        bool wasActive = device?.IsActive ?? false;
+        bool isActive = mmDevice != null;
+        if (wasActive == isActive) return;
+
+        if (device == null)
+        {
+            string name;
+            try { name = mmDevice!.FriendlyName; } catch { return; }
+            device = new DeviceInfo { Id = deviceId, FriendlyName = name };
+            AvailableDevices.Add(device);
+            CaptureDevices.Add(device);
+        }
+        device.IsActive = isActive;
+
+        var slot = OutputSlots.FirstOrDefault(s => s.DeviceId == deviceId);
+        if (slot != null)
+        {
+            slot.ResetRetries();
+            if (isActive) slot.Attach(); else slot.Detach();
+            RefreshSlots();
+            ScheduleRecovery();
+        }
+
+        if (IsRunning && device == _selectedSource) StartPlayback();
+        PruneDevices();
+    }
+
+    private void OnDefaultDeviceChanged()
+    {
+        if (VolumeSyncEnabled)
+        {
+            _volumeSync.Start();
+            ApplySystemVolume();
+        }
+
+        // Windows can report the same change more than once; avoid needless gaps
+        if (IsRunning && _selectedSource.Id == AutoSourceId
+            && _deviceMonitor.GetDefaultOutputId() != _captureEngine.CaptureDeviceId)
+            StartPlayback();
+    }
+
+    #endregion
+
+    #region Playback
 
     private void TogglePlayback()
     {
-        if (IsPlaying)
+        if (IsRunning) StopPlayback();
+        else if (OutputSlots.Count == 0) ShowNotice("Add an output device first");
+        else StartPlayback();
+    }
+
+    public void StartPlayback()
+    {
+        StopEngines();
+        foreach (var slot in OutputSlots) slot.ResetRetries();
+
+        MMDevice? source = null;
+        if (_selectedSource.Id != AutoSourceId)
         {
-            _router.StopAll();
-            _captureEngine.Stop();
-            IsPlaying = false;
-            Status = "Stopped";
+            source = _deviceMonitor.GetActiveOutput(_selectedSource.Id);
+            if (source == null)
+            {
+                // OnDeviceChanged starts playback once the device is back
+                SetStatus(PlaybackStatus.Waiting, $"Waiting for {_selectedSource.FriendlyName}");
+                RefreshSlots();
+                return;
+            }
+        }
+
+        try
+        {
+            _captureEngine.Start(source);
+            string sourceId = _captureEngine.CaptureDeviceId!;
+            using var device = _deviceMonitor.GetActiveOutput(sourceId);
+            bool isBluetooth = device != null && AudioOutputChannel.IsBluetoothDevice(device);
+            Router.Start(_captureEngine.WaveFormat!, sourceId, AudioOutputChannel.LatencyFor(isBluetooth));
+            SetStatus(PlaybackStatus.Playing);
+        }
+        catch (Exception ex)
+        {
+            StopEngines();
+            SetStatus(PlaybackStatus.Waiting, $"Source unavailable, retrying ({ex.Message})");
+        }
+
+        RefreshSlots();
+        ScheduleRecovery();
+    }
+
+    public void StopPlayback()
+    {
+        StopEngines();
+        _recoveryTimer.Stop();
+        SetStatus(PlaybackStatus.Stopped);
+        RefreshSlots();
+    }
+
+    private void StopEngines()
+    {
+        _captureEngine.Stop();
+        Router.Stop();
+    }
+
+    private void OnCaptureFailed()
+    {
+        if (!IsRunning) return;
+        StopEngines();
+        SetStatus(PlaybackStatus.Waiting, "Source lost, reconnecting");
+        RefreshSlots();
+        ScheduleRecovery();
+    }
+
+    private bool SourceNeedsRetry => _status == PlaybackStatus.Waiting && _selectedSource.IsActive;
+
+    /// <summary>Starts periodic retries if the source or any output has failed.</summary>
+    public void ScheduleRecovery()
+    {
+        if (IsRunning && (SourceNeedsRetry || OutputSlots.Any(s => s.NeedsRetry)))
+            _recoveryTimer.Start();
+    }
+
+    private void Recover()
+    {
+        _recoveryTimer.Stop();
+        if (!IsRunning) return;
+
+        if (SourceNeedsRetry)
+        {
+            StartPlayback();
         }
         else
         {
-            StartPlayback(GetSelectedCaptureMMDevice());
+            foreach (var slot in OutputSlots.Where(s => s.NeedsRetry).ToList())
+                slot.Retry();
+            RefreshSlots();
         }
+        ScheduleRecovery();
     }
 
-    private void RestartWithNewCaptureDevice()
+    #endregion
+
+    #region Settings
+
+    /// <summary>Saves shortly after the last change, so dragging a slider writes the file once.</summary>
+    public void SaveSettings()
     {
-        _router.StopAll();
-        _captureEngine.Stop();
-        IsPlaying = false;
-        StartPlayback(GetSelectedCaptureMMDevice());
+        _saveTimer.Stop();
+        _saveTimer.Start();
     }
 
-    private void StartPlayback(MMDevice? captureDevice)
+    private void SaveNow()
     {
-        _captureEngine.Start(captureDevice);
-        _router.CaptureSourceDeviceId = GetActiveCaptureDeviceId();
-        _router.CaptureChannels = _captureEngine.WaveFormat?.Channels ?? 2;
-        _router.InitializeAll();
-        _router.StartAll();
-        _router.ApplyAutoDelay();
-        IsPlaying = true;
-        Status = "Playing System Audio";
-
-        // Refresh delay display on all slots
-        foreach (var slot in OutputSlots)
-            slot.RefreshDelay();
+        _settings.OutputSlots = OutputSlots.Select(s => s.ToSettings()).ToList();
+        try { _settingsService.Save(_settings); } catch { }
     }
 
-    private void OnDeviceRemoved(object? sender, string deviceId)
-    {
-        System.Windows.Application.Current?.Dispatcher.Invoke(() =>
-        {
-            // Remove from available devices
-            var dev = AvailableDevices.FirstOrDefault(d => d.Id == deviceId);
-            if (dev != null) AvailableDevices.Remove(dev);
+    #endregion
 
-            // Remove any output slots using this device
-            var slotsToRemove = OutputSlots.Where(s => s.DeviceId == deviceId).ToList();
-            foreach (var slot in slotsToRemove)
-            {
-                OutputSlots.Remove(slot);
-                _router.RemoveDevice(deviceId);
-            }
-        });
-    }
-
-    private void OnDeviceAdded(object? sender, DeviceInfo deviceInfo)
-    {
-        System.Windows.Application.Current?.Dispatcher.Invoke(() =>
-        {
-            if (!AvailableDevices.Any(d => d.Id == deviceInfo.Id))
-                AvailableDevices.Add(deviceInfo);
-        });
-    }
-
-    private void OnDefaultDeviceChanged(object? sender, string defaultDeviceId)
-    {
-        System.Windows.Application.Current?.Dispatcher.Invoke(() =>
-        {
-            _volumeSync.Restart();
- 
-            if (IsPlaying)
-            {
-                // Only auto-restart capture if using Auto (default) mode
-                if (_selectedCaptureDevice == null || _selectedCaptureDevice.IsDefault)
-                {
-                    _captureEngine.Stop();
-                    _captureEngine.Start();
-                    _router.CaptureSourceDeviceId = GetActiveCaptureDeviceId();
-                    _router.InitializeAll();
-                    _router.StartAll();
-                    _router.ApplyAutoDelay();
- 
-                    foreach (var slot in OutputSlots)
-                        slot.RefreshDelay();
-                }
-            }
-        });
-    }
-
-    private void SaveSettings()
-    {
-        // User manually changed a setting → update volume sync reference
-        _volumeSync.MarkReferenceVolume();
-        _settings.OutputSlots.Clear();
-        foreach (var slot in OutputSlots)
-        {
-            if (string.IsNullOrEmpty(slot.DeviceId)) continue;
-            _settings.OutputSlots.Add(new OutputSlotSettings
-            {
-                DeviceId = slot.DeviceId,
-                Volume = slot.Volume,
-                FineTuneMs = slot.FineTuneMs,
-                ChannelMode = (int)slot.ChannelMode
-            });
-        }
- 
-        // Serialize to JSON string immediately (fast & thread-safe)
-        var json = System.Text.Json.JsonSerializer.Serialize(_settings, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
- 
-        // Debounce actual disk writing to prevent blocking UI/audio threads
-        _saveSettingsTimer?.Dispose();
-        _saveSettingsTimer = new System.Threading.Timer(_ =>
-        {
-            try
-            {
-                _settingsService.SaveJson(json);
-            }
-            catch { }
-        }, null, 500, Timeout.Infinite);
-    }
- 
-    public event PropertyChangedEventHandler? PropertyChanged;
-    protected void OnPropertyChanged([CallerMemberName] string? name = null)
-        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
- 
     public void Dispose()
     {
-        // Flush any unsaved settings synchronously on exit
-        _saveSettingsTimer?.Dispose();
-        _saveSettingsTimer = null;
-        try
-        {
-            _settingsService.Save(_settings);
-        }
-        catch { }
- 
-        _syncDebounce?.Dispose();
+        if (_disposed) return;
+        _disposed = true;
+
+        _saveTimer.Stop();
+        _recoveryTimer.Stop();
+        _noticeTimer.Stop();
+        _meterTimer.Stop();
+        SaveNow();
+
         _volumeSync.Dispose();
-        _router.Dispose();
         _captureEngine.Dispose();
+        Router.Dispose();
         _deviceMonitor.Dispose();
     }
 }

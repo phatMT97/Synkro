@@ -10,7 +10,11 @@ Multi-speaker audio router for Windows. Captures system audio and plays through 
 - **Auto delay compensation** — syncs wired and Bluetooth speakers automatically
 - **Per-device fine-tune** — adjust timing per speaker (±300ms) for perfect sync
 - **Stereo L/R separation** — assign Left or Right channel to individual speakers
-- **Volume boost up to 500%** — tanh soft compression, no distortion
+- **Volume boost up to 500%** — soft compression keeps peaks from clipping
+- **Mute and level meter** per output
+- **Auto reconnect** — an unplugged or switched-off speaker keeps its settings and resumes when it returns
+- **Follow system volume** — optionally apply Windows volume and mute to every output
+- **Runs in the background** — tray icon, start with Windows, start playing on launch
 - **Source selector** — choose which audio device to capture from (supports VB-Audio Virtual Cable, FxSound, etc.)
 - **Format auto-detection** — resamples when capture and output devices use different sample rates
 - **Dark theme UI** — clean, minimal interface
@@ -55,16 +59,18 @@ If you route audio through **FxSound** (e.g., Windows default output is FxSound,
 
 Auto-delay compensates for Bluetooth vs wired latency differences. If sync still isn't perfect:
 
-- Each device has **-5 / +5** buttons to adjust timing
+- Each device has **Sync − / +** buttons (5 ms steps, hold to repeat, click the value to reset)
 - If a speaker plays **too early** → increase its fine-tune (+)
 - If a speaker plays **too late** → decrease its fine-tune (-)
 
 ## Tips
 
-- Close button asks: **Yes** = minimize to tray, **No** = exit
-- Right-click tray icon to fully exit
-- Volume above 100% uses soft compression — louder without distortion
-- Settings (devices, volume, fine-tune, L/R) are saved automatically
+- The left half of the volume slider is 0–100%, the right half is the 100–500% boost. Click the percentage to reset to 100%
+- Above 100% the device's own Windows volume is raised too, and put back when you stop
+- The source device already plays the audio itself, so an output set to the same device stays silent (playing to it would echo)
+- The gear button has the startup, close and system volume options
+- Right-click the tray icon to start, stop or exit
+- Settings (devices, volume, mute, fine-tune, L/R) are saved automatically
 
 ## Build from source
 

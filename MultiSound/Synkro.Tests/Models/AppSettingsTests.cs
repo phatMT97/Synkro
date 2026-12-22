@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Synkro.Models;
 using Xunit;
 
 namespace Synkro.Tests.Models;
@@ -6,43 +7,35 @@ namespace Synkro.Tests.Models;
 public class AppSettingsTests
 {
     [Fact]
-    public void RoundTrip_SerializeDeserialize_PreservesValues()
+    public void Defaults_AreReasonable()
     {
-        var settings = new Synkro.Models.AppSettings
-        {
-            MinimizeToTray = true,
-            GlobalFineTuneOffsetMs = 12,
-            Devices = new Dictionary<string, Synkro.Models.DeviceSettings>
-            {
-                ["device-id-123"] = new()
-                {
-                    FriendlyName = "Realtek Audio",
-                    Enabled = true,
-                    Volume = 0.8f,
-                    DelayOffsetMs = 15
-                }
-            }
-        };
+        var settings = new AppSettings();
 
-        var json = JsonSerializer.Serialize(settings);
-        var deserialized = JsonSerializer.Deserialize<Synkro.Models.AppSettings>(json);
-
-        Assert.NotNull(deserialized);
-        Assert.True(deserialized.MinimizeToTray);
-        Assert.Equal(12, deserialized.GlobalFineTuneOffsetMs);
-        Assert.True(deserialized.Devices.ContainsKey("device-id-123"));
-        Assert.Equal("Realtek Audio", deserialized.Devices["device-id-123"].FriendlyName);
-        Assert.Equal(0.8f, deserialized.Devices["device-id-123"].Volume);
+        Assert.Equal(CloseBehavior.Ask, settings.CloseBehavior);
+        Assert.False(settings.AutoStartPlayback);
+        Assert.False(settings.VolumeSyncEnabled);
+        Assert.Null(settings.CaptureDeviceId);
+        Assert.Empty(settings.OutputSlots);
     }
 
     [Fact]
-    public void Defaults_AreReasonable()
+    public void ReadsSettingsWrittenByOlderVersions()
     {
-        var settings = new Synkro.Models.AppSettings();
+        const string json = """
+            {
+              "MinimizeToTray": true,
+              "CaptureDeviceId": "src",
+              "OutputSlots": [ { "DeviceId": "a", "Volume": 1.5, "FineTuneMs": -20, "ChannelMode": 2 } ]
+            }
+            """;
 
-        Assert.True(settings.MinimizeToTray);
-        Assert.Equal(0, settings.GlobalFineTuneOffsetMs);
-        Assert.NotNull(settings.Devices);
-        Assert.Empty(settings.Devices);
+        var settings = JsonSerializer.Deserialize<AppSettings>(json)!;
+
+        Assert.Equal("src", settings.CaptureDeviceId);
+        var slot = Assert.Single(settings.OutputSlots);
+        Assert.Equal(1.5f, slot.Volume);
+        Assert.Equal(-20, slot.FineTuneMs);
+        Assert.Equal(2, slot.ChannelMode);
+        Assert.False(slot.IsMuted);
     }
 }

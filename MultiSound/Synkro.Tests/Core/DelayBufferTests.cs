@@ -43,25 +43,50 @@ public class DelayBufferTests
     }
 
     [Fact]
-    public void UpdateDelay_ChangesBufferSize()
+    public void OddSampleCounts_DoNotSwapChannels()
+    {
+        // 5 ms at 44.1 kHz stereo is 441 samples, which is not a whole number of frames
+        var buffer = new DelayBuffer(sampleRate: 44100, channels: 2, delayMs: 5);
+        var data = Stereo(1000, left: 1f, right: -1f);
+
+        buffer.Process(data, data, data.Length);
+
+        Assert.Equal(1f, data[^2]);
+        Assert.Equal(-1f, data[^1]);
+    }
+
+    [Fact]
+    public void UpdateDelay_KeepsPlayingWithoutGap()
     {
         var buffer = new DelayBuffer(sampleRate: 48000, channels: 2, delayMs: 0);
-        var input = new float[] { 1.0f, 2.0f };
-        var output = new float[2];
+        var data = Stereo(4800, 0.5f, 0.5f);
+        buffer.Process(data, new float[data.Length], data.Length);
 
-        buffer.Process(input, output, 2);
-        Assert.Equal(new float[] { 1.0f, 2.0f }, output);
+        buffer.UpdateDelay(50);
+        var output = new float[data.Length];
+        buffer.Process(data, output, data.Length);
 
-        // Now add delay
-        buffer.UpdateDelay(1);
+        Assert.All(output, s => Assert.Equal(0.5f, s, 4));
+    }
 
-        int delaySamples = 48000 * 2 * 1 / 1000;
-        var input2 = new float[delaySamples];
-        Array.Fill(input2, 5.0f);
-        var output2 = new float[delaySamples];
-        buffer.Process(input2, output2, delaySamples);
+    [Fact]
+    public void Clear_DropsOldAudio()
+    {
+        var buffer = new DelayBuffer(sampleRate: 48000, channels: 2, delayMs: 10);
+        var loud = Stereo(480, 1f, 1f);
+        buffer.Process(loud, loud, loud.Length);
 
-        // Output should be silence (buffer was reset on delay change)
-        Assert.All(output2, sample => Assert.Equal(0.0f, sample));
+        buffer.Clear();
+        var output = new float[960];
+        buffer.Process(new float[960], output, 960);
+
+        Assert.All(output, s => Assert.Equal(0f, s));
+    }
+
+    private static float[] Stereo(int frames, float left, float right)
+    {
+        var data = new float[frames * 2];
+        for (int i = 0; i < frames; i++) { data[i * 2] = left; data[i * 2 + 1] = right; }
+        return data;
     }
 }

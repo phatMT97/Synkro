@@ -1,0 +1,30 @@
+<Window x:Class="Synkro.CloseDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Close Synkro"
+        Width="320" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner"
+        WindowStyle="None" ResizeMode="NoResize" ShowInTaskbar="False"
+        Background="{StaticResource BgBrush}"
+        UseLayoutRounding="True">
+    <Border BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" Padding="20">
+        <StackPanel>
+            <TextBlock Text="Keep Synkro running?" Foreground="{StaticResource TextBrush}"
+                       FontSize="15" FontWeight="SemiBold"/>
+            <TextBlock Text="It can keep playing from the system tray after the window closes."
+                       Foreground="{StaticResource SubtextBrush}" FontSize="12"
+                       TextWrapping="Wrap" Margin="0,6,0,16"/>
+            <CheckBox x:Name="RememberCheck" Style="{StaticResource ModernCheck}"
+                      Content="Don't ask again" FontSize="12" Margin="0,0,0,16"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="Cancel" IsCancel="True" Style="{StaticResource RoundBtn}"
+                        Height="32" Padding="14,0" FontSize="12"/>
+                <Button Content="Exit" Click="Exit_Click" Style="{StaticResource RoundBtn}"
+                        Height="32" Padding="14,0" FontSize="12" Margin="8,0,0,0"/>
+                <Button Content="Keep in tray" IsDefault="True" Click="Minimize_Click"
+                        Style="{StaticResource PrimaryBtn}"
+                        Height="32" Padding="14,0" FontSize="12" Margin="8,0,0,0"/>
+            </StackPanel>
+        </StackPanel>
+    </Border>
+</Window>

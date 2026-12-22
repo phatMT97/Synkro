@@ -4,13 +4,17 @@ using Synkro.Models;
 
 namespace Synkro.Services;
 
+/// <summary>
+/// Lists render devices and reports changes. The events are raised on a Windows audio thread;
+/// handlers must return quickly and must not wait for the UI thread.
+/// </summary>
 public class DeviceMonitorService : IMMNotificationClient, IDisposable
 {
     private readonly MMDeviceEnumerator _enumerator;
 
-    public event EventHandler<DeviceInfo>? DeviceAdded;
-    public event EventHandler<string>? DeviceRemoved;
-    public event EventHandler<string>? DefaultDeviceChanged;
+    /// <summary>A device (render or capture) was plugged in, unplugged, enabled or disabled.</summary>
+    public event Action<string>? DeviceChanged;
+    public event Action<string?>? DefaultDeviceChanged;
 
     public DeviceMonitorService()
     {
@@ -21,24 +25,38 @@ public class DeviceMonitorService : IMMNotificationClient, IDisposable
     public List<DeviceInfo> GetOutputDevices()
     {
         var devices = new List<DeviceInfo>();
-        foreach (var device in _enumerator.EnumerateAudioEndPoints(
-            DataFlow.Render, DeviceState.Active))
+        foreach (var device in _enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
         {
-            devices.Add(new DeviceInfo
+            using (device)
             {
-                Id = device.ID,
-                FriendlyName = device.FriendlyName,
-                IsActive = true
-            });
+                // A device can vanish or have a broken driver; that must not hide the others
+                try { devices.Add(new DeviceInfo { Id = device.ID, FriendlyName = device.FriendlyName }); }
+                catch { }
+            }
         }
         return devices;
     }
 
-    public MMDevice? GetDeviceById(string id)
+    /// <summary>Returns the device if it is a render device that is currently usable.</summary>
+    public MMDevice? GetActiveOutput(string id)
     {
         try
         {
-            return _enumerator.GetDevice(id);
+            var device = _enumerator.GetDevice(id);
+            if (device.DataFlow == DataFlow.Render && device.State == DeviceState.Active)
+                return device;
+            device.Dispose();
+        }
+        catch { }
+        return null;
+    }
+
+    public string? GetDefaultOutputId()
+    {
+        try
+        {
+            using var device = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            return device.ID;
         }
         catch
         {
@@ -47,45 +65,23 @@ public class DeviceMonitorService : IMMNotificationClient, IDisposable
     }
 
     // IMMNotificationClient
-    public void OnDeviceStateChanged(string deviceId, DeviceState newState)
-    {
-        if (newState == DeviceState.Active)
-        {
-            var device = GetDeviceById(deviceId);
-            if (device?.DataFlow == DataFlow.Render)
-            {
-                DeviceAdded?.Invoke(this, new DeviceInfo
-                {
-                    Id = deviceId,
-                    FriendlyName = device.FriendlyName,
-                    IsActive = true
-                });
-            }
-        }
-        else
-        {
-            DeviceRemoved?.Invoke(this, deviceId);
-        }
-    }
+    public void OnDeviceStateChanged(string deviceId, DeviceState newState) => DeviceChanged?.Invoke(deviceId);
+    public void OnDeviceAdded(string pwstrDeviceId) => DeviceChanged?.Invoke(pwstrDeviceId);
+    public void OnDeviceRemoved(string deviceId) => DeviceChanged?.Invoke(deviceId);
+    public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
 
-    public void OnDeviceAdded(string pwstrDeviceId) { }
-    public void OnDeviceRemoved(string deviceId)
-    {
-        DeviceRemoved?.Invoke(this, deviceId);
-    }
-    public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
+    public void OnDefaultDeviceChanged(DataFlow flow, Role role, string? defaultDeviceId)
     {
         if (flow == DataFlow.Render && role == Role.Multimedia)
-            DefaultDeviceChanged?.Invoke(this, defaultDeviceId);
+            DefaultDeviceChanged?.Invoke(defaultDeviceId);
     }
-    public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
 
     public void Dispose()
     {
         try
         {
-            _enumerator?.UnregisterEndpointNotificationCallback(this);
-            _enumerator?.Dispose();
+            _enumerator.UnregisterEndpointNotificationCallback(this);
+            _enumerator.Dispose();
         }
         catch { }
     }

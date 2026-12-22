@@ -28,8 +28,7 @@ public class SettingsServiceTests : IDisposable
         var settings = _service.Load();
 
         Assert.NotNull(settings);
-        Assert.True(settings.MinimizeToTray);
-        Assert.Empty(settings.Devices);
+        Assert.Empty(settings.OutputSlots);
     }
 
     [Fact]
@@ -37,20 +36,20 @@ public class SettingsServiceTests : IDisposable
     {
         var settings = new AppSettings
         {
-            MinimizeToTray = false,
-            GlobalFineTuneOffsetMs = 25,
-            Devices = new Dictionary<string, DeviceSettings>
-            {
-                ["id-1"] = new() { FriendlyName = "Speaker", Volume = 0.5f }
-            }
+            CloseBehavior = CloseBehavior.Exit,
+            VolumeSyncEnabled = true,
+            OutputSlots = { new() { DeviceId = "id-1", DeviceName = "Speaker", Volume = 0.5f, IsMuted = true } }
         };
 
         _service.Save(settings);
         var loaded = _service.Load();
 
-        Assert.False(loaded.MinimizeToTray);
-        Assert.Equal(25, loaded.GlobalFineTuneOffsetMs);
-        Assert.Equal(0.5f, loaded.Devices["id-1"].Volume);
+        Assert.Equal(CloseBehavior.Exit, loaded.CloseBehavior);
+        Assert.True(loaded.VolumeSyncEnabled);
+        var slot = Assert.Single(loaded.OutputSlots);
+        Assert.Equal("Speaker", slot.DeviceName);
+        Assert.Equal(0.5f, slot.Volume);
+        Assert.True(slot.IsMuted);
     }
 
     [Fact]
@@ -60,7 +59,14 @@ public class SettingsServiceTests : IDisposable
 
         var settings = _service.Load();
 
-        Assert.NotNull(settings);
-        Assert.True(settings.MinimizeToTray);
+        Assert.Empty(settings.OutputSlots);
+    }
+
+    [Fact]
+    public void Load_NullSlots_ReturnsEmptyList()
+    {
+        File.WriteAllText(Path.Combine(_tempDir, "settings.json"), "{\"OutputSlots\": null}");
+
+        Assert.Empty(_service.Load().OutputSlots);
     }
 }

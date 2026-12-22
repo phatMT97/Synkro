@@ -7,6 +7,7 @@ namespace Synkro.Services;
 public class SettingsService
 {
     private readonly string _filePath;
+    private readonly object _writeLock = new();
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true
@@ -32,8 +33,10 @@ public class SettingsService
                 return new AppSettings();
 
             var json = File.ReadAllText(_filePath);
-            return JsonSerializer.Deserialize<AppSettings>(json, JsonOptions)
-                   ?? new AppSettings();
+            var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions)
+                           ?? new AppSettings();
+            settings.OutputSlots ??= new();
+            return settings;
         }
         catch
         {
@@ -44,15 +47,13 @@ public class SettingsService
     public void Save(AppSettings settings)
     {
         var json = JsonSerializer.Serialize(settings, JsonOptions);
-        SaveJson(json);
-    }
-
-    public void SaveJson(string json)
-    {
-        var dir = Path.GetDirectoryName(_filePath)!;
-        Directory.CreateDirectory(dir);
-        var tempPath = _filePath + ".tmp";
-        File.WriteAllText(tempPath, json);
-        File.Move(tempPath, _filePath, overwrite: true);
+        lock (_writeLock)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_filePath)!);
+            // Write to a temp file first so a crash cannot leave a half-written settings file
+            var tempPath = _filePath + ".tmp";
+            File.WriteAllText(tempPath, json);
+            File.Move(tempPath, _filePath, overwrite: true);
+        }
     }
 }

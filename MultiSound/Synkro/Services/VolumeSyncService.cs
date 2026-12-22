@@ -3,121 +3,101 @@ using NAudio.CoreAudioApi;
 namespace Synkro.Services;
 
 /// <summary>
-/// Monitors the default audio endpoint volume and fires scale events.
-/// When system volume changes, all output slots scale proportionally.
-/// Uses event-driven COM notifications for instant updates, with a polling fallback
-/// for compatibility with virtual audio devices (e.g. VB-Audio).
+/// Follows the volume and mute state of the default output device. Uses change notifications,
+/// plus slow polling for virtual devices (e.g. VB-Audio) that do not send them.
 /// </summary>
 public class VolumeSyncService : IDisposable
 {
-    private MMDeviceEnumerator? _enumerator;
-    private MMDevice? _defaultDevice;
-    private AudioEndpointVolume? _endpointVolume;
-    private float _referenceVolume;
-    private float _lastVolume;
-    private Timer? _pollTimer;
-
-    private const int PollIntervalMs = 250; // Increased poll interval since event-driven handles hot path
+    private const int PollIntervalMs = 250;
     private const float ChangeThreshold = 0.001f;
 
-    /// <summary>
-    /// Fires when system volume changes. Parameter is the scale factor
-    /// relative to the reference volume (e.g., 0.5 means system went to 50% of reference).
-    /// </summary>
-    public event EventHandler<float>? VolumeScaleChanged;
+    private readonly object _lock = new();
+    private MMDevice? _device;
+    private AudioEndpointVolume? _endpointVolume;
+    private Timer? _pollTimer;
+    private float _level = 1f;
+
+    /// <summary>System volume 0..1, or 0 while muted.</summary>
+    public float Level { get { lock (_lock) return _level; } }
+
+    /// <summary>The device being followed; null when stopped.</summary>
+    public string? DeviceId { get; private set; }
+
+    /// <summary>Raised on a background thread.</summary>
+    public event Action? LevelChanged;
 
     public void Start()
     {
+        Stop();
         try
         {
-            _enumerator = new MMDeviceEnumerator();
-            _defaultDevice = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-            _endpointVolume = _defaultDevice.AudioEndpointVolume;
-            _referenceVolume = _endpointVolume.MasterVolumeLevelScalar;
-            _lastVolume = _referenceVolume;
-
-            // Subscribe to real-time COM notifications
-            _endpointVolume.OnVolumeNotification += OnVolumeNotificationReceived;
-
-            _pollTimer = new Timer(PollVolume, null, PollIntervalMs, PollIntervalMs);
+            using var enumerator = new MMDeviceEnumerator();
+            var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            var endpoint = device.AudioEndpointVolume;
+            lock (_lock)
+            {
+                _device = device;
+                _endpointVolume = endpoint;
+                _level = ReadLevel(endpoint);
+            }
+            DeviceId = device.ID;
+            endpoint.OnVolumeNotification += OnVolumeNotification;
+            _pollTimer = new Timer(_ => Poll(), null, PollIntervalMs, PollIntervalMs);
         }
-        catch { }
+        catch
+        {
+            Stop(); // no default device: outputs play at their own volume
+        }
     }
 
     public void Stop()
     {
+        _pollTimer?.Dispose();
+        _pollTimer = null;
+        DeviceId = null;
+
+        MMDevice? device;
+        AudioEndpointVolume? endpoint;
+        lock (_lock)
+        {
+            device = _device;
+            endpoint = _endpointVolume;
+            _device = null;
+            _endpointVolume = null;
+            _level = 1f;
+        }
+
         try
         {
-            _pollTimer?.Dispose();
-            _pollTimer = null;
-            if (_endpointVolume != null)
-            {
-                _endpointVolume.OnVolumeNotification -= OnVolumeNotificationReceived;
-                _endpointVolume = null;
-            }
-            _defaultDevice?.Dispose();
-            _defaultDevice = null;
-            _enumerator?.Dispose();
-            _enumerator = null;
+            if (endpoint != null) endpoint.OnVolumeNotification -= OnVolumeNotification;
+            device?.Dispose();
         }
         catch { }
     }
 
-    public void Restart()
+    private static float ReadLevel(AudioEndpointVolume endpoint)
+        => endpoint.Mute ? 0f : endpoint.MasterVolumeLevelScalar;
+
+    private void OnVolumeNotification(AudioVolumeNotificationData data)
+        => SetLevel(data.Muted ? 0f : data.MasterVolume);
+
+    private void Poll()
     {
-        Stop();
-        Start();
+        AudioEndpointVolume? endpoint;
+        lock (_lock) endpoint = _endpointVolume;
+        if (endpoint == null) return;
+        try { SetLevel(ReadLevel(endpoint)); } catch { }
     }
 
-    /// <summary>
-    /// Record current system volume as the new baseline.
-    /// Call this when the user manually adjusts a slot volume in the app.
-    /// </summary>
-    public void MarkReferenceVolume()
+    private void SetLevel(float level)
     {
-        try
+        lock (_lock)
         {
-            var vol = _endpointVolume?.MasterVolumeLevelScalar ?? 1.0f;
-            _referenceVolume = vol;
-            _lastVolume = vol;
+            if (_endpointVolume == null || Math.Abs(level - _level) < ChangeThreshold) return;
+            _level = level;
         }
-        catch { }
+        LevelChanged?.Invoke();
     }
 
-    private void OnVolumeNotificationReceived(AudioVolumeNotificationData data)
-    {
-        try
-        {
-            if (_referenceVolume <= 0.001f) return;
-
-            float current = data.MasterVolume;
-            if (MathF.Abs(current - _lastVolume) < ChangeThreshold) return;
-
-            _lastVolume = current;
-            float scale = current / _referenceVolume;
-            VolumeScaleChanged?.Invoke(this, scale);
-        }
-        catch { }
-    }
-
-    private void PollVolume(object? state)
-    {
-        try
-        {
-            if (_endpointVolume == null || _referenceVolume <= 0.001f) return;
-
-            float current = _endpointVolume.MasterVolumeLevelScalar;
-            if (MathF.Abs(current - _lastVolume) < ChangeThreshold) return;
-
-            _lastVolume = current;
-            float scale = current / _referenceVolume;
-            VolumeScaleChanged?.Invoke(this, scale);
-        }
-        catch { }
-    }
-
-    public void Dispose()
-    {
-        Stop();
-    }
+    public void Dispose() => Stop();
 }
